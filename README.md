@@ -167,6 +167,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build_exe.ps1
 - 不转换模型。`.pth → .ms` 是另一条链路，本工具只接受已经转好的文件。
 - 系统对话框（选文件夹、另存为、关于）由 Windows 绘制，深色主题盖不到它们。
 - 不支持批量，一次一张卡。
+- **语音模型不会被真正验证**。程序只检查 `text2dur.ms` / `mel2wav.ms` 是否存在、是不是 0 字节，不会去解析 MindSpore Lite 格式。换句话说，把一个无关文件改名成 `.ms` 也能打包成功，要到手机上才会暴露。所以语音包请务必用 `converter/` 转出来，别手改名。
 - 界面截图里的标题栏可能是浅色的 —— 那是截图工具的限制，真实桌面是深色。
 
 ## 许可
