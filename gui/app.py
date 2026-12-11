@@ -1,0 +1,973 @@
+#!/usr/bin/env python3
+"""CardStudio 主窗口（T3 tkinter 图形界面）。
+
+职责：
+* 高 DPI / 中文字体 / 主题初始化；
+* 选择后端：优先真实核心引擎，失败回落 ``gui.mock_core`` 并在标题栏标 (MOCK)；
+* 两个标签页（打包 / 体检已有卡）与全局状态栏、菜单；
+* ``--smoke`` 无人值守冒烟（建真实窗口 → 填数据 → 截图 → 退出）。
+
+界面只通过核心引擎的四个公开函数取数据，不 import core 的内部模块。
+"""
+
+from __future__ import annotations
+
+import sys
+
+# 在 Windows 控制台/重定向场景下防止中文输出抛 UnicodeEncodeError。
+# pythonw 下 sys.stdout 可能为 None，所以两处都要判空。
+for _stream in ("stdout", "stderr"):
+    _s = getattr(sys, _stream, None)
+    if _s is not None and hasattr(_s, "reconfigure"):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+
+import argparse
+import ctypes
+import os
+import shutil
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+# 允许两种运行方式：`python gui/app.py`（脚本）与 `python -m gui.app`（包）。
+_HERE = Path(__file__).resolve().parent
+_ROOT = _HERE.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+import tkinter as tk  # noqa: E402
+from tkinter import messagebox, ttk  # noqa: E402
+
+from gui import theme  # noqa: E402
+from gui import widgets  # noqa: E402
+from gui.guide import AUTO_STEPS, MINIMAL_TREE, PREPARE_NOTES  # noqa: E402
+from gui.inspect_tab import InspectTab  # noqa: E402
+from gui.pack_tab import PackTab  # noqa: E402
+from gui.screenshot import capture_window_png  # noqa: E402
+from gui.widgets import GhostButton, Pill, SegmentedTabs  # noqa: E402
+
+APP_TITLE = "CardStudio — 角色卡打包工具"
+VERSION = "0.1 (T3)"
+
+
+# ---------------------------------------------------------------------------
+# 环境初始化
+# ---------------------------------------------------------------------------
+
+
+def make_dpi_aware() -> int:
+    """声明 DPI 感知并返回系统 DPI（非 Windows / 老系统回退 96）。
+
+    必须在创建 Tk() 之前调用，否则 Tk 会按 96dpi 建窗口，150% 缩放的机器上
+    整个界面会糊成一片。
+    """
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # PROCESS_SYSTEM_DPI_AWARE
+    except Exception:  # noqa: BLE001 - 非 Windows / 旧系统忽略
+        pass
+    try:
+        return int(ctypes.windll.user32.GetDpiForSystem())
+    except Exception:  # noqa: BLE001
+        return 96
+
+
+def load_backend(*, force_mock: bool = False, allow_fallback: bool = True):
+    """返回 (backend, is_mock, 后端名称)。真实核心引擎优先，失败回落 mock。
+
+    第三个值只用于界面展示（「关于」对话框里的「后端：…」），
+    所以必须是用户看得懂的话，不能写模块名。
+
+    这里捕获 Exception 而不是仅 ImportError：core/ 正在被另一个子项目并发写入，
+    可能出现"文件存在但语法不全/函数缺失"的中间态，此时界面也应该能起来。
+    """
+    if not force_mock:
+        try:
+            from core import api as api_module  # type: ignore[import-not-found]
+
+            required = ("validate", "pack", "unpack", "inspect")
+            missing = [name for name in required if not callable(getattr(api_module, name, None))]
+            if missing:
+                raise ImportError("核心引擎缺少函数：" + "、".join(missing))
+            return api_module, False, "本地引擎"
+        except Exception as exc:  # noqa: BLE001
+            print(f"[backend] 核心引擎不可用（{type(exc).__name__}: {exc}），回落到示例数据")
+            if not allow_fallback:
+                raise
+    try:
+        from gui import mock_core as mock_module
+    except ImportError:  # pragma: no cover
+        import mock_core as mock_module  # type: ignore[no-redef]
+    return mock_module, True, "示例数据"
+
+
+# ---------------------------------------------------------------------------
+# 主窗口
+# ---------------------------------------------------------------------------
+
+
+class CardStudioApp(tk.Tk):
+    def __init__(self, backend, is_mock: bool, backend_note: str, *, dpi: int = 96, smoke: bool = False):
+        super().__init__()
+        self.backend = backend
+        self.is_mock = is_mock
+        self.backend_note = backend_note
+        self.samples_dir = str(_ROOT / "samples")
+        self.smoke = smoke
+
+        self._smoke_ok = False
+        self._smoke_screenshot = ""
+        self._smoke_do_pack = False
+        self._smoke_cancel = False
+        self._smoke_temp_dirs: list[str] = []
+        self._smoke_deadline = 0.0
+
+        self._setup_scale(dpi)
+        self._setup_window()
+        self._setup_style()
+        self._build_layout()
+        self._build_menu()
+        # 用 <Map> 而不是 after(10)：绑定随窗口一起销毁，不会在快速关闭时
+        # 留下"invalid command name"的 Tcl 噪音；从最小化恢复时重设一次也无害。
+        self.bind("<Map>", lambda _e: self._apply_dark_titlebar(), add="+")
+
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.set_status("就绪：先选素材文件夹，或切到「体检已有卡」看看手里的 .lcard。")
+
+    # ---- 初始化 -------------------------------------------------------
+
+    def _setup_scale(self, dpi: int) -> None:
+        dpi = int(dpi) if dpi and dpi > 0 else 96
+        try:
+            self.tk.call("tk", "scaling", dpi / 72.0)  # 点 → 像素
+        except tk.TclError:
+            pass
+        # 窗口几何按 DPI 比例放大（字体已由 tk scaling 放大，这样两者同步）；
+        # 超过 150% 不再放大，避免小屏塞不下。
+        theme.SCALE = max(1.0, min(1.5, dpi / 96.0))
+
+    def _setup_window(self) -> None:
+        title = APP_TITLE + ("  (MOCK)" if self.is_mock else "")
+        self.title(title)
+        self.configure(bg=theme.BG)
+        width = int(900 * theme.SCALE)
+        height = int(680 * theme.SCALE)
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        width = min(width, int(screen_w * 0.92))
+        height = min(height, int(screen_h * 0.9))
+        x = max(0, (screen_w - width) // 2)
+        y = max(0, (screen_h - height) // 3)
+        self.geometry(f"{width}x{height}+{x}+{y}")
+        # 最小尺寸按 900x680 的设计尺寸缩放，同时不超过屏幕的 90%，
+        # 避免 150% DPI 的小屏笔记本上窗口比屏幕还大。
+        self.minsize(
+            min(int(900 * theme.SCALE), int(screen_w * 0.9)),
+            min(int(680 * theme.SCALE), int(screen_h * 0.85)),
+        )
+
+        # 中文字体：优先 Microsoft YaHei UI，其次 Microsoft YaHei / SimHei。
+        family = theme.pick_family(self)
+        try:
+            families = set(tkfont_families(self))
+        except Exception:  # noqa: BLE001
+            families = set()
+        mono = "Consolas" if "Consolas" in families else family
+        theme.use_family(family, mono)
+        theme.apply_named_fonts(self, family)
+        self._load_brand_assets()
+
+    def _load_brand_assets(self) -> None:
+        """窗口图标 + 顶栏 logo。
+
+        图标是 tools/icon-src.png（1024px）。Tk 只能整倍数 subsample，
+        所以按目标像素算一个整数倍率；文件缺失/格式不支持就跳过，
+        顶栏退回自绘标记，绝不让界面因为缺图标起不来。
+        """
+        self._logo_photo = None
+        ico = _ROOT / "tools" / "CardStudio.ico"
+        if ico.is_file():
+            try:
+                self.iconbitmap(str(ico))
+            except tk.TclError:
+                pass
+        png = _ROOT / "tools" / "icon-src.png"
+        if not png.is_file():
+            return
+        try:
+            image = tk.PhotoImage(file=str(png))
+            target = max(8, theme.px(30))
+            factor = max(1, int(round(image.width() / float(target))))
+            if factor > 1:
+                image = image.subsample(factor, factor)
+            self._logo_photo = image
+        except (tk.TclError, OSError, ValueError):
+            self._logo_photo = None
+
+    def _apply_dark_titlebar(self) -> None:
+        """让 Windows 标题栏也变深色（委托给 widgets，对话框也用同一份实现）。"""
+        widgets.apply_dark_titlebar(self)
+
+    def _setup_style(self) -> None:
+        self._setup_style_ttk()
+
+    def _setup_style_ttk(self) -> None:
+        # 真正的控件已全部自绘；ttk 只负责滚动条，这里把它染深。
+        theme.init_ttk(self)
+        base = theme.BODY
+        try:
+            self.option_add("*Font", base)
+        except tk.TclError:
+            pass
+
+    def _build_layout(self) -> None:
+        self.grid_rowconfigure(1, weight=1)
+        self.grid_columnconfigure(0, weight=1)
+
+        self._build_header()
+
+        self.notebook = SegmentedTabs(self)
+        self.notebook.grid(row=1, column=0, sticky="nsew")
+        self.pack_tab = PackTab(self.notebook.body, backend=self.backend, app=self)
+        self.inspect_tab = InspectTab(self.notebook.body, backend=self.backend, app=self)
+        self.notebook.add(self.pack_tab, text="打包")
+        self.notebook.add(self.inspect_tab, text="体检已有卡")
+
+        self._build_statusbar()
+
+    # ---- 顶栏 ---------------------------------------------------------
+
+    def _build_header(self) -> None:
+        header = tk.Frame(self, bg=theme.PANEL, height=theme.px(56))
+        header.grid(row=0, column=0, sticky="ew")
+        header.grid_propagate(False)
+        header.grid_rowconfigure(0, weight=1)
+        header.grid_rowconfigure(1, weight=1)
+        header.grid_columnconfigure(2, weight=1)
+        self._header = header
+
+        rule = tk.Frame(header, bg=theme.LINE, height=max(1, theme.px(1)))
+        rule.place(relx=0, rely=1.0, anchor="sw", relwidth=1.0)
+
+        logo = self._build_logo(header)
+        logo.grid(
+            row=0, column=0, rowspan=2, sticky="w",
+            padx=(theme.px(20), theme.px(12)),
+        )
+
+        titlebox = tk.Frame(header, bg=theme.PANEL)
+        titlebox.grid(row=0, column=1, rowspan=2, sticky="w")
+        tk.Label(
+            titlebox, text="CardStudio", bg=theme.PANEL, fg=theme.TEXT,
+            font=theme.H1, anchor="w",
+        ).pack(anchor="w")
+        tk.Label(
+            titlebox, text="角色卡打包工具 · 纯本地处理", bg=theme.PANEL,
+            fg=theme.TEXT_SUB, font=theme.SMALL, anchor="w",
+        ).pack(anchor="w")
+
+        right = tk.Frame(header, bg=theme.PANEL)
+        right.grid(row=0, column=2, rowspan=2, sticky="e", padx=(0, theme.px(20)))
+        # 菜单入口放在顶栏里：Windows 原生菜单栏是系统画的，无法染深，
+        # 会在深色界面上留下一条刺眼的白带（见 _build_menu 的说明）。
+        self._menu_bar = tk.Frame(right, bg=theme.PANEL)
+        self._menu_bar.pack(side="left", padx=(0, theme.px(18)))
+
+        if self.is_mock:
+            badge_text, badge_fg, badge_bg, badge_border = (
+                "MOCK 示例数据", theme.WARN, theme.WARN_BG, theme.WARN,
+            )
+        else:
+            badge_text, badge_fg, badge_bg, badge_border = (
+                "真实核心引擎", theme.ACCENT, theme.PANEL_2, theme.ACCENT,
+            )
+        Pill(
+            right, text=badge_text, fg=badge_fg, fill=badge_bg, border=badge_border,
+            font=theme.SMALL, height=26, padx=12, surface=theme.PANEL,
+        ).pack(side="left")
+
+    def _build_logo(self, parent) -> tk.Misc:
+        if self._logo_photo is not None:
+            return tk.Label(
+                parent, image=self._logo_photo, bg=theme.PANEL, bd=0, highlightthickness=0,
+            )
+        # 兜底：和 App 图标同构的自绘小标记（深底 + 线框卡片 + 薄荷绿点缀）
+        size = float(theme.px(30))
+        canvas = tk.Canvas(
+            parent, width=theme.px(30), height=theme.px(30),
+            bg=theme.PANEL, highlightthickness=0, bd=0, takefocus=0,
+        )
+        line = max(1, theme.px(2))
+        canvas.create_polygon(
+            widgets.rounded_rect_points(0, 0, size, size, size * 0.24),
+            smooth=True, fill=theme.PANEL_2, outline=theme.LINE,
+        )
+        canvas.create_polygon(
+            widgets.rounded_rect_points(size * 0.24, size * 0.3, size * 0.62, size * 0.7, size * 0.1),
+            smooth=True, fill="", outline=theme.TEXT, width=line,
+        )
+        canvas.create_polygon(
+            widgets.rounded_rect_points(size * 0.62, size * 0.44, size * 0.82, size * 0.5, size * 0.03),
+            smooth=True, fill=theme.ACCENT, outline="",
+        )
+        return canvas
+
+    # ---- 状态栏 -------------------------------------------------------
+
+    def _build_statusbar(self) -> None:
+        bar = tk.Frame(self, bg=theme.PANEL, height=theme.px(24))
+        bar.grid(row=2, column=0, sticky="ew")
+        bar.grid_propagate(False)
+        bar.grid_columnconfigure(0, weight=1)
+
+        rule = tk.Frame(bar, bg=theme.LINE, height=max(1, theme.px(1)))
+        rule.place(relx=0, rely=0, anchor="nw", relwidth=1.0)
+
+        self.status_var = tk.StringVar(value="就绪。")
+        tk.Label(
+            bar, textvariable=self.status_var, anchor="w", bg=theme.PANEL,
+            fg=theme.TEXT_SUB, font=theme.SMALL, padx=theme.px(14),
+        ).grid(row=0, column=0, sticky="ew")
+        tk.Label(
+            bar,
+            # 用户可见的措辞：不暴露内部模块名。
+            # 后端来源仍只看 is_mock 这一个标志，不新增状态源。
+            text=("示例数据" if self.is_mock else "本地引擎") + " ｜ 仅本地处理，不联网",
+            anchor="e", bg=theme.PANEL, fg=theme.TEXT_DIM, font=theme.SMALL,
+            padx=theme.px(14),
+        ).grid(row=0, column=1, sticky="e")
+
+    def _build_menu(self) -> None:
+        """菜单挂在顶栏上，用自绘标签 + Tk 弹出菜单（可以完全染深）。
+
+        为什么不用 ``self.configure(menu=menubar)``：Windows 的菜单栏由系统绘制，
+        ``*Menu.background`` 之类的选项对它无效，深色界面上会留一条白带。
+        Tk 的 *弹出菜单* 是自己画的（颜色可控），所以只把菜单条本身换成标签。
+        菜单项与命令保持原样（选择素材文件夹 / 打开 .lcard / 退出 / 素材清单 / 关于）。
+        """
+        file_menu = tk.Menu(self, tearoff=False)
+        file_menu.add_command(label="选择素材文件夹…", command=self.pack_tab.choose_folder)
+        file_menu.add_command(label="打开 .lcard…", command=self.inspect_tab.choose_file)
+        file_menu.add_separator()
+        file_menu.add_command(label="退出", command=self._on_close)
+
+        help_menu = tk.Menu(self, tearoff=False)
+        help_menu.add_command(label="最小素材清单", command=self.show_guide_dialog)
+        help_menu.add_command(label="关于 CardStudio", command=self._show_about)
+
+        self._menus = {"文件": file_menu, "帮助": help_menu}
+        self._menu_button(self._menu_bar, "文件", file_menu)
+        self._menu_button(self._menu_bar, "帮助", help_menu)
+
+    def _menu_button(self, parent, text: str, menu: tk.Menu) -> None:
+        self._style_menu(menu)
+        label = tk.Label(
+            parent,
+            text=text,
+            bg=theme.PANEL,
+            fg=theme.TEXT_SUB,
+            font=theme.SMALL,
+            padx=theme.px(8),
+            pady=theme.px(3),
+            cursor="hand2",
+        )
+        label.pack(side="left", padx=(0, theme.px(2)))
+        label.bind("<Enter>", lambda _e: label.configure(fg=theme.TEXT))
+        label.bind("<Leave>", lambda _e: label.configure(fg=theme.TEXT_SUB))
+        label.bind("<Button-1>", lambda _e, m=menu, w=label: self._post_menu(m, w))
+
+    @staticmethod
+    def _style_menu(menu: tk.Menu) -> None:
+        menu.configure(
+            bg=theme.PANEL,
+            fg=theme.TEXT,
+            activebackground=theme.PANEL_2,
+            activeforeground=theme.TEXT,
+            disabledforeground=theme.TEXT_DIM,
+            selectcolor=theme.ACCENT,
+            activeborderwidth=0,
+            bd=0,
+            relief="flat",
+            font=theme.SMALL,
+        )
+
+    @staticmethod
+    def _post_menu(menu: tk.Menu, anchor: tk.Misc) -> None:
+        try:
+            x = anchor.winfo_rootx()
+            y = anchor.winfo_rooty() + anchor.winfo_height() + theme.px(2)
+            menu.tk_popup(x, y)
+        finally:
+            try:
+                menu.grab_release()
+            except tk.TclError:
+                pass
+
+    # ---- 对外接口（各页通过 app 引用调用） ----------------------------
+
+    def set_status(self, text: str, kind: str = "info") -> None:
+        self.status_var.set(text)
+
+    def switch_to_pack(self) -> None:
+        self.notebook.select(self.pack_tab)
+        self.set_status("已切到「打包」页：选择素材文件夹后会自动校验。")
+
+    def show_guide_dialog(self) -> None:
+        if getattr(self, "_guide_dialog", None) is not None:
+            try:
+                if self._guide_dialog.winfo_exists():
+                    self._guide_dialog.lift()
+                    return
+            except tk.TclError:
+                pass
+        text = (
+            MINIMAL_TREE
+            + "\n\n"
+            + PREPARE_NOTES
+            + "\n\n"
+            + AUTO_STEPS
+            + "\n\n常见失败对照\n"
+            "· 打出卡导入失败？先看「校验结果」里的 error，每一条都对应错误码表里的一条。\n"
+            "· 旧卡能读不能导入？多半是 v1 没有自带语音（E3006），用「打包」页补 vits/ 重打包。\n"
+            "· 台词不生效？运行时只读 vits/lines.json，打包器会自动把根 lines.json 镜像过去。"
+        )
+        self._guide_dialog = GuideDialog(self, title="最小素材清单", text=text)
+
+    def _show_about(self) -> None:
+        messagebox.showinfo(
+            "关于 CardStudio",
+            f"CardStudio 图形界面 v{VERSION}\n\n"
+            f"后端：{self.backend_note}\n"
+            f"样例目录：{self.samples_dir}\n\n"
+            "本程序只在本机读写文件，不联网。",
+            parent=self,
+        )
+
+    def _on_close(self) -> None:
+        busy = self.pack_tab.is_busy or self.inspect_tab.is_busy
+        if busy and not self.smoke:
+            if not messagebox.askyesno(
+                "仍在处理",
+                "正在校验 / 打包 / 体检，确定要退出吗？\n"
+                "中途退出可能留下不完整的产物文件。",
+                parent=self,
+            ):
+                return
+        self.destroy()
+
+    # ---- 冒烟 ---------------------------------------------------------
+
+    @property
+    def smoke_ok(self) -> bool:
+        return bool(self._smoke_ok)
+
+    def start_smoke(self, *, screenshot: str = "", do_pack: bool = False, cancel: bool = False) -> None:
+        """无人值守冒烟：填数据 → 等异步任务 → 截图 → 退出。
+
+        时序全部用 after 串起来，不 sleep，能真实验证线程/队列/UI 刷新路径。
+        """
+        self.smoke = True
+        self._smoke_do_pack = bool(do_pack)
+        self._smoke_cancel = bool(cancel)
+        stem = "cardstudio-smoke"
+        if self._smoke_cancel:
+            stem += "-cancel"
+        elif do_pack:
+            stem += "-pack"
+        self._smoke_screenshot = screenshot or str(_HERE / "_smoke" / f"{stem}.png")
+        self._smoke_ok = True
+        self._smoke_errors: list[str] = []
+        self._smoke_deadline = time.monotonic() + 25.0
+        # 启动截图必须先于"填数据"完成：首帧布局在慢机器上要 ~0.5s，
+        # 所以给 _smoke_fill 留足间隔（只改节奏，不改任何输出文本）。
+        self.after(150, self._smoke_initial_shot)
+        self.after(700, self._smoke_fill)
+        self.after(1400, self._smoke_after_fill)
+
+    def _smoke_fail(self, message: str) -> None:
+        self._smoke_ok = False
+        self._smoke_errors.append(message)
+        print(f"[smoke] 失败：{message}")
+
+    def _smoke_folder(self) -> str:
+        sample = Path(self.samples_dir) / "minimal-src"
+        if sample.is_dir():
+            return str(sample)
+        # samples 被挪走时兜底：造一个最小目录，只要能跑通 UI 流程即可
+        tmp = Path(tempfile.mkdtemp(prefix="cardstudio-smoke-"))
+        self._smoke_temp_dirs.append(str(tmp))
+        (tmp / "live2d").mkdir(parents=True, exist_ok=True)
+        (tmp / "vits").mkdir(parents=True, exist_ok=True)
+        (tmp / "vits" / "meta.json").write_text('{"sample_rate": 22050}', encoding="utf-8")
+        (tmp / "vits" / "text2dur.ms").write_bytes(b"0" * 1024)
+        (tmp / "vits" / "mel2wav.ms").write_bytes(b"0" * 1024)
+        (tmp / "live2d" / "mock.model3.json").write_text(
+            '{"Version": 3, "FileReferences": {}}', encoding="utf-8"
+        )
+        (tmp / "persona.txt").write_text("测试人格", encoding="utf-8")
+        return str(tmp)
+
+    def _smoke_cancel_folder(self) -> str:
+        """取消测试专用素材目录。
+
+        真 core 打 5 KB 的 samples 只要几十毫秒，150 ms 后请求取消时早就打完了
+        —— 那不是取消逻辑的锅，是夹具太小。这里复制一份 minimal-src 再塞进
+        一批 64 KB 的不可压缩文件，让打包持续足够久，取消回调才有机会生效。
+        """
+        source = Path(self._smoke_folder())
+        root = Path(tempfile.mkdtemp(prefix="cardstudio-cancel-src-"))
+        self._smoke_temp_dirs.append(str(root))
+        card = root / "card"
+        shutil.copytree(source, card)
+        bulk = card / "live2d" / "textures" / "_bulk"
+        bulk.mkdir(parents=True, exist_ok=True)
+        payload = os.urandom(64 * 1024)
+        for index in range(600):
+            (bulk / f"bulk_{index:04d}.bin").write_bytes(payload)
+        print(
+            f"[smoke] 取消测试素材：{card}（追加 600 个 64 KB 文件，"
+            f"约 {600 * 64 / 1024:.0f} MB）"
+        )
+        return str(card)
+
+    def _smoke_initial_shot(self) -> None:
+        """启动态截图：此时还没选文件夹，校验面板显示最小素材清单的目录树引导。
+
+        必须 update() 一次让首帧真正画出来（只 update_idletasks 的话输入框等
+        子窗口还没上色，截到的会是边框色块）。为了不让"填数据"的定时器抢在
+        截图之前触发，它的延时留得比首帧布局宽裕（见 start_smoke）。
+        """
+        try:
+            self.update_idletasks()
+            self.update()
+            self._smoke_take_shot("startup")
+        except tk.TclError as exc:
+            self._smoke_fail(f"启动态截图异常：{exc!r}")
+
+    def _smoke_fill(self) -> None:
+        try:
+            # mock 的 pack 自带步进延迟，用小素材就够测取消；真 core 需要够长的
+            # 打包时间才可能被取消，所以用带大文件批次的临时目录。
+            if self._smoke_cancel and not self.is_mock:
+                folder = self._smoke_cancel_folder()
+            else:
+                folder = self._smoke_folder()
+            workdir = _HERE / "_smoke"
+            workdir.mkdir(parents=True, exist_ok=True)
+            out_path = workdir / "smoke-out.lcard"
+            if self._smoke_cancel:
+                # 上一次打包残留会干扰"取消后是否留下半成品"的判断，先清掉。
+                try:
+                    out_path.unlink()
+                except FileNotFoundError:
+                    pass
+            self.pack_tab.apply_smoke_data(folder=folder, out_path=str(out_path))
+            lcard = Path(self.samples_dir) / "minimal.lcard"
+            if lcard.is_file():
+                self.inspect_tab.load_path(str(lcard))
+            self.update_idletasks()
+            print(
+                "[smoke] 窗口已建立："
+                f"backend={'MOCK' if self.is_mock else 'core.api'}，"
+                f"标题={self.title()!r}，"
+                f"窗口={self.winfo_width()}x{self.winfo_height()}，"
+                f"DPI 缩放={theme.SCALE:.2f}，字体={theme.FAMILY}"
+            )
+            print(
+                f"[smoke] 已填数据：素材文件夹={folder}，ID=minimal，名字=最小测试卡，"
+                f"输出={out_path}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            self._smoke_fail(f"填充数据异常：{exc!r}")
+
+    def _smoke_counts_text(self, view) -> str:
+        counts = view.counts()
+        report = view.report() or {}
+        return (
+            f"错误 {counts['error']} / 警告 {counts['warning']} / 提示 {counts['info']}，"
+            f"parsable={report.get('parsable')}, ok={report.get('ok')}, "
+            f"importable={report.get('importable')}"
+        )
+
+    def _smoke_after_fill(self) -> None:
+        if self.pack_tab.is_busy or self.inspect_tab.is_busy:
+            if time.monotonic() < self._smoke_deadline:
+                self.after(120, self._smoke_after_fill)
+                return
+            self._smoke_fail("等待校验/体检完成超时")
+            self._smoke_finish()
+            return
+
+        print("[smoke] 打包页：" + self._smoke_counts_text(self.pack_tab.issues))
+        print("[smoke] 打包页结论：" + self.pack_tab.issues.verdict_text())
+        print(f"[smoke] 打包按钮：{self.pack_tab.pack_btn.cget('text')!r}，"
+              f"state={self.pack_tab.pack_btn.state()}")
+        print("[smoke] 体检页：" + self._smoke_counts_text(self.inspect_tab.issues))
+        print("[smoke] 体检页结论：" + self.inspect_tab.issues.verdict_text())
+
+        if self._smoke_do_pack:
+            print("[smoke] 触发打包流程（需要 clean 情景或可导入素材）…")
+            self.pack_tab.start_pack()
+            if self._smoke_cancel:
+                self.after(150, self._smoke_request_cancel)
+            else:
+                # 打包中截一张：证明子线程打包时主线程仍在刷新进度条。
+                self.after(100, self._smoke_pack_progress_shot)
+            self.after(200, self._smoke_wait_pack)
+        else:
+            self.after(150, self._smoke_capture_main)
+
+    def _smoke_pack_progress_shot(self) -> None:
+        try:
+            if not self.pack_tab.is_busy:
+                print("[smoke] 打包结束太快，没截到进行中的进度")
+                return
+            self.update_idletasks()
+            self.update()
+            print(
+                "[smoke] 打包中："
+                + str(self.pack_tab.progress_info.cget("text"))
+                + "；取消按钮 state="
+                + str(self.pack_tab.cancel_btn.state())
+            )
+            self._smoke_take_shot("packing")
+        except tk.TclError as exc:
+            self._smoke_fail(f"打包中截图异常：{exc!r}")
+
+    def _smoke_request_cancel(self) -> None:
+        try:
+            print("[smoke] 请求取消打包（验证 cancel 回调路径）…")
+            self.pack_tab._cancel_pack()
+        except Exception as exc:  # noqa: BLE001
+            self._smoke_fail(f"取消打包异常：{exc!r}")
+
+    def _smoke_report_cancel(self) -> None:
+        info = str(self.pack_tab.progress_info.cget("text"))
+        out_path = self.pack_tab.out_var.get().strip()
+        exists = Path(out_path).exists() if out_path else False
+        print(f"[smoke] 取消结果：progress_info={info!r}，产物存在={exists}")
+        if self.pack_tab._pack_result is not None:
+            self._smoke_fail("取消请求太晚，打包已经完成")
+        if "已取消" not in info:
+            self._smoke_fail("取消后进度信息没有变成「已取消」")
+        if exists:
+            self._smoke_fail("取消后仍留下了不完整的产物文件")
+        if self._smoke_ok:
+            print("[smoke] 取消路径验证通过")
+
+    def _smoke_take_shot(self, suffix: str = "") -> str:
+        """抓一张窗口截图；suffix 非空时命名为 xxx-suffix.png。"""
+        base = Path(self._smoke_screenshot)
+        path = str(base if not suffix else base.with_name(f"{base.stem}-{suffix}{base.suffix}"))
+        if not path:
+            return ""
+        try:
+            base.parent.mkdir(parents=True, exist_ok=True)
+            ok, message = capture_window_png(self.winfo_id(), path)
+        except Exception as exc:  # noqa: BLE001
+            ok, message = False, f"异常：{exc!r}"
+        exists = Path(path).is_file()
+        size = Path(path).stat().st_size if exists else 0
+        print(f"[smoke] 截图：{path}（ok={ok}，{message}，存在={exists}，字节={size}）")
+        if not ok:
+            self._smoke_fail("截图失败：" + message)
+        return path
+
+    def _smoke_capture_main(self) -> None:
+        """截主界面 + 展开第一条建议后的界面，证明 hint 不是直接堆在列表里。"""
+        try:
+            self.notebook.select(self.pack_tab)
+            self.update_idletasks()
+            self.update()
+            self._smoke_take_shot("")
+            if self.pack_tab.issues.expand_first_hint():
+                self.update_idletasks()
+                self.update()
+                self._smoke_take_shot("hint")
+            else:
+                print("[smoke] 提示：当前打包页没有可展开的 hint")
+        except tk.TclError as exc:
+            self._smoke_fail(f"截图阶段 UI 异常：{exc!r}")
+        self.after(120, self._smoke_legacy)
+
+    def _smoke_legacy(self) -> None:
+        """加载 v1 无语音卡，验证「可解析但不可导入」的双轨文案。"""
+        legacy = Path(self.samples_dir) / "legacy-v1-no-voice.lcard"
+        if not legacy.is_file():
+            self._smoke_finish()
+            return
+        try:
+            self.notebook.select(self.inspect_tab)
+            self.inspect_tab.load_path(str(legacy))
+        except tk.TclError as exc:
+            self._smoke_fail(f"加载旧卡异常：{exc!r}")
+        self.after(200, self._smoke_after_legacy)
+
+    def _smoke_after_legacy(self) -> None:
+        if self.inspect_tab.is_busy:
+            if time.monotonic() < self._smoke_deadline:
+                self.after(120, self._smoke_after_legacy)
+                return
+            self._smoke_fail("等待旧卡体检超时")
+            self._smoke_finish()
+            return
+        print("[smoke] 旧卡（v1 无语音）：" + self._smoke_counts_text(self.inspect_tab.issues))
+        print("[smoke] 旧卡结论：" + self.inspect_tab.issues.verdict_text())
+        self.update_idletasks()
+        self.update()
+        self._smoke_take_shot("legacy")
+        self.after(120, self._smoke_guide)
+
+    def _smoke_guide(self) -> None:
+        """截「最小素材清单」对话框，证明目录树确实搬进了界面。"""
+        try:
+            self.show_guide_dialog()
+            dialog = getattr(self, "_guide_dialog", None)
+            if dialog is None:
+                self._smoke_fail("帮助对话框没有创建")
+                self.after(120, self._smoke_finish)
+                return
+            dialog.update_idletasks()
+            dialog.update()
+            base = Path(self._smoke_screenshot)
+            path = base.with_name(f"{base.stem}-guide{base.suffix}")
+            base.parent.mkdir(parents=True, exist_ok=True)
+            ok, message = capture_window_png(dialog.winfo_id(), str(path))
+            exists = path.is_file()
+            size = path.stat().st_size if exists else 0
+            print(f"[smoke] 截图：{path}（ok={ok}，{message}，存在={exists}，字节={size}）")
+            if not ok:
+                self._smoke_fail("帮助对话框截图失败：" + message)
+            dialog.destroy()
+        except Exception as exc:  # noqa: BLE001
+            self._smoke_fail(f"帮助对话框异常：{exc!r}")
+        self.after(120, self._smoke_finish)
+
+    def _smoke_wait_pack(self) -> None:
+        if self.pack_tab.is_busy or getattr(self.pack_tab, "_done_dialog_open", False):
+            if time.monotonic() < self._smoke_deadline:
+                self.after(150, self._smoke_wait_pack)
+                return
+            self._smoke_fail("等待打包完成超时")
+            self._smoke_finish()
+            return
+
+        if self._smoke_cancel:
+            self._smoke_report_cancel()
+            self.after(150, self._smoke_capture_main)
+            return
+
+        result = self.pack_tab._pack_result
+        artifact = self.pack_tab._artifact_report
+        if not isinstance(result, dict) or not result.get("ok"):
+            self._smoke_fail("打包没有成功完成")
+        else:
+            print(
+                "[smoke] 打包结果："
+                f"out={result.get('out_path')}，bytes={result.get('bytes')}，"
+                f"entries={result.get('entries')}"
+            )
+        if not isinstance(artifact, dict):
+            self._smoke_fail("打包后没有拿到产物复校报告")
+        else:
+            print("[smoke] 产物复校：" + self._smoke_counts_text(self.pack_tab.issues))
+            print("[smoke] 产物复校结论：" + self.pack_tab.issues.verdict_text())
+        print(f"[smoke] 进度信息：{self.pack_tab.progress_info.cget('text')}")
+        self.after(150, self._smoke_capture_main)
+
+    def _smoke_finish(self) -> None:
+        try:
+            self.update_idletasks()
+            self.update()
+        except tk.TclError:
+            pass
+        print("[smoke] " + ("SMOKE OK" if self._smoke_ok else "SMOKE FAILED"))
+        self.after(250, self._smoke_quit)
+
+    def _smoke_quit(self) -> None:
+        for path in self._smoke_temp_dirs:
+            shutil.rmtree(path, ignore_errors=True)
+        self._smoke_temp_dirs = []
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+
+
+def tkfont_families(root: tk.Misc) -> list[str]:
+    import tkinter.font as tkfont
+
+    return list(tkfont.families(root))
+
+
+class GuideDialog(tk.Toplevel):
+    """「最小素材清单」对话框：目录树 + 准备要点 + 打包器自动完成的事。"""
+
+    def __init__(self, parent: tk.Misc, *, title: str, text: str):
+        super().__init__(parent)
+        self.title(title)
+        self.configure(bg=theme.BG)
+        self.transient(parent)
+        width = min(int(900 * theme.SCALE), int(self.winfo_screenwidth() * 0.9))
+        height = min(int(660 * theme.SCALE), int(self.winfo_screenheight() * 0.85))
+        self.geometry(f"{width}x{height}")
+        self.minsize(int(600 * theme.SCALE), int(400 * theme.SCALE))
+
+        card = widgets.RoundedCard(self, surface=theme.BG, pad=(16, 14))
+        card.pack(fill="both", expand=True, padx=theme.px(14), pady=theme.px(14))
+        card.body.grid_rowconfigure(0, weight=1)
+        card.body.grid_columnconfigure(0, weight=1)
+
+        text_widget = tk.Text(
+            card.body,
+            wrap="none",
+            bd=0,
+            highlightthickness=0,
+            bg=theme.PANEL_2,
+            fg=theme.TEXT_SUB,
+            insertbackground=theme.TEXT,
+            selectbackground=theme.ACCENT_DK,
+            selectforeground=theme.ON_ACCENT,
+            font=theme.MONO,
+            padx=theme.px(12),
+            pady=theme.px(10),
+        )
+        text_widget.grid(row=0, column=0, sticky="nsew")
+        yscroll = ttk.Scrollbar(card.body, orient="vertical", command=text_widget.yview)
+        yscroll.grid(row=0, column=1, sticky="ns", padx=(theme.px(6), 0))
+        xscroll = ttk.Scrollbar(card.body, orient="horizontal", command=text_widget.xview)
+        xscroll.grid(row=1, column=0, sticky="ew", pady=(theme.px(6), 0))
+        text_widget.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        text_widget.insert("1.0", text)
+        text_widget.configure(state="disabled")
+
+        footer = tk.Frame(card.body, bg=theme.PANEL)
+        footer.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(theme.px(12), 0))
+        GhostButton(footer, text="关闭", command=self.destroy).pack(side="right")
+
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self._center(parent)
+        self.bind("<Map>", lambda _e: widgets.apply_dark_titlebar(self), add="+")
+
+    def _center(self, parent: tk.Misc) -> None:
+        self.update_idletasks()
+        width = self.winfo_width() or int(900 * theme.SCALE)
+        height = self.winfo_height() or int(660 * theme.SCALE)
+        try:
+            x = parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)
+            y = parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 2)
+        except tk.TclError:
+            x = y = 80
+        self.geometry(f"{width}x{height}+{max(0, x)}+{max(0, y)}")
+
+
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="CardStudio —— 把素材文件夹打包成 .lcard（Windows 桌面界面）"
+    )
+    parser.add_argument(
+        "--smoke",
+        action="store_true",
+        help="无人值守冒烟：建立真实窗口、填入示例数据、截图后退出（退出码 0）",
+    )
+    parser.add_argument(
+        "--smoke-pack",
+        action="store_true",
+        help="冒烟时额外走一次完整打包流程（建议同时指定 --scenario clean）",
+    )
+    parser.add_argument(
+        "--smoke-cancel",
+        action="store_true",
+        help="冒烟时走一次「打包中途取消」流程（隐含 --smoke --smoke-pack，建议配 --scenario clean）",
+    )
+    parser.add_argument(
+        "--scenario",
+        choices=("demo", "clean"),
+        default="",
+        help="MOCK 演示情景：demo=1错误2警告1提示；clean=0错误（可打包）",
+    )
+    parser.add_argument(
+        "--screenshot",
+        default="",
+        help="冒烟时窗口截图输出路径（PNG）；默认写 gui/_smoke/cardstudio-smoke.png",
+    )
+    parser.add_argument(
+        "--real",
+        action="store_true",
+        help="强制使用真实核心引擎（不可用时直接失败，不回落 MOCK）",
+    )
+    parser.add_argument("--version", action="version", version=f"CardStudio GUI {VERSION}")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    # 冒烟默认强制 MOCK：结果确定、不依赖 core-engine 的进度；
+    # 要测真数据时加 --smoke --real。
+    smoke_requested = bool(args.smoke or args.smoke_pack or args.smoke_cancel)
+    force_mock = smoke_requested and not args.real
+    try:
+        backend, is_mock, note = load_backend(
+            force_mock=force_mock, allow_fallback=not args.real
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"无法加载核心引擎：{exc}")
+        return 3
+
+    if is_mock:
+        # 打包类冒烟必须用 clean 情景（demo 情景故意带 1 个错误，按钮会被禁用）。
+        scenario = args.scenario
+        if not scenario and (args.smoke_pack or args.smoke_cancel):
+            scenario = "clean"
+        if scenario:
+            setter = getattr(backend, "set_scenario", None)
+            if callable(setter):
+                setter(scenario)
+                note += f"；情景={scenario}"
+
+    dpi = make_dpi_aware()
+    try:
+        app = CardStudioApp(backend, is_mock, note, dpi=dpi, smoke=smoke_requested)
+    except tk.TclError as exc:
+        print(f"无法创建窗口（没有可用的桌面会话？）：{exc}")
+        return 2
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+        return 2
+
+    if smoke_requested:
+        app.start_smoke(
+            screenshot=args.screenshot,
+            do_pack=args.smoke_pack or args.smoke_cancel,
+            cancel=args.smoke_cancel,
+        )
+    try:
+        app.mainloop()
+    except KeyboardInterrupt:
+        try:
+            app.destroy()
+        except tk.TclError:
+            pass
+        return 0
+    finally:
+        try:
+            app.destroy()
+        except tk.TclError:
+            pass
+
+    if smoke_requested and not app.smoke_ok:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,27 @@
+# ---- 构建产物（可重新生成，不进仓库） ----
+build/
+dist/
+*.spec
+
+# ---- 可执行文件：默认不进 git ----
+# 建议把这两份作为 GitHub Release 附件上传，而不是提交进仓库。
+# 如果你就是想把二进制放进仓库，把下面两行删掉即可。
+可执行文件/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+*.egg-info/
+
+# ---- 开发期产物 ----
+gui/_smoke/
+*.log
+tools/_preview-256.png
+
+# ---- 编辑器 / 系统 ----
+.idea/
+.vscode/
+Thumbs.db
+desktop.ini

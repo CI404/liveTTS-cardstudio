@@ -1,0 +1,11 @@
+# 统一按 LF 存储，避免 Windows 检出后整仓显示「已修改」
+* text=auto eol=lf
+
+# 二进制，不要做换行归一化
+*.png binary
+*.ico binary
+*.lcard binary
+*.ms binary
+
+# PowerShell 脚本在 Windows 上按 CRLF 更省心（同时要求 UTF-8 BOM）
+*.ps1 text eol=crlf

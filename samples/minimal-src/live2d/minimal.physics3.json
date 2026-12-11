@@ -1,0 +1,11 @@
+{
+  "Version": 3,
+  "Meta": {
+    "PhysicsSettingCount": 0,
+    "TotalInputCount": 0,
+    "TotalOutputCount": 0,
+    "VertexCount": 0,
+    "Fps": 30
+  },
+  "PhysicsSettings": []
+}

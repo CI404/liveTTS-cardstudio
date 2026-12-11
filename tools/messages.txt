@@ -1,0 +1,105 @@
+# CardStudio 构建 / 冒烟脚本共用的配置与文案表
+# 编码：UTF-8 无 BOM
+#
+# 【为什么中文不直接写在 .ps1 里】
+#   Windows PowerShell 5.1 解析"无 BOM 的 UTF-8 脚本"时按 ANSI 代码页(936)解码，
+#   脚本里的中文会直接变成语法错误（已实测）；加 BOM 又能跑，但违反项目
+#   "UTF-8 无 BOM"的硬约束。所以 .ps1 保持纯 ASCII，中文一律从这个文件读，
+#   脚本里显式用 -Encoding UTF8 / Encoding.UTF8 解码，两边都不破。
+#
+# 格式：key=文案
+#   * 以 # 开头或空行忽略；
+#   * 只按第一个 "=" 切分，等号后的内容原样保留（末尾空白会裁掉）；
+#   * 值里的 {0} {1} 之类占位符由 PowerShell 的 -f 填。
+#
+# ---------------------------------------------------------------------------
+# 配置：换机器 / 换 Python 环境只改这两行
+# ---------------------------------------------------------------------------
+cfg.root=
+# cfg.python 是本机推荐值；换机器时**可以整行留空**，脚本会回落到 PATH 上的 python.exe。
+cfg.python=D:\VITS更新计划\4_训练工具\vits-upgrade\.venv\Scripts\python.exe
+
+# ---------------------------------------------------------------------------
+# 构建脚本 build_exe.ps1
+# ---------------------------------------------------------------------------
+b.title=CardStudio EXE 构建
+b.step.env=环境检查
+b.step.ico=生成图标
+b.step.test=回归测试（EXE 之前先确认引擎没坏）
+b.step.build=构建
+b.step.clean=清理中间产物
+b.step.info=写构建信息
+b.root=项目根
+b.python=Python
+b.pyinstaller=PyInstaller
+b.appver=界面版本
+b.envok=环境检查通过
+b.envbad=环境检查失败
+b.test.skip=已跳过回归测试（-SkipTests）
+b.test.ok=回归测试通过
+b.test.bad=回归测试失败：EXE 没有构建
+b.mode.onefile=onefile（单文件，双击即用）
+b.mode.onedir=onedir（目录版，启动快）
+b.build.ok={0} 构建完成
+b.summary=构建结果
+b.colhead=模式      产物                                 大小       sha256(前16)       耗时
+b.total=总耗时
+b.info=构建信息
+b.ok=构建成功
+b.fail=构建失败
+b.err.nopython=找不到指定的 Python，PATH 上的 python 是 Microsoft Store 存根，必须用全路径：
+b.err.missing=缺少必需文件
+b.err.stepfail={0} 失败
+b.note.samples=附带数据：samples\（冒烟要用 minimal-src / minimal.lcard / 旧卡）
+b.note.hidden=显式收集动态导入：core.* 与 gui.*（gui/app.py 用 try/except 切后端，静态分析会漏）
+b.note.clean=--clean 已开启：PyInstaller 缓存不会脏
+b.warn.big=提示：产物偏大（>60 MB），可以用 --exclude-module 排掉不用的标准库
+
+# ---------------------------------------------------------------------------
+# 冒烟脚本 smoke_exe.ps1
+# ---------------------------------------------------------------------------
+s.title=EXE 干净环境冒烟
+s.mode=模式
+s.stage=复制产物到临时目录（验证脱离源码树也能跑）
+s.cleanpath=清空 PATH（只留系统目录），并清掉 PYTHON* 环境变量
+s.probe=干净 PATH 下的 python 探测
+s.nopython=未找到 python（符合预期：这就是"没有 Python 环境"）
+s.foundpython=警告：仍然能找到 python，干净环境不成立
+s.run=启动第 {0} 次：参数 {1}
+s.exitok=退出码 0（{0} 毫秒）
+s.exitbad=退出码 {0}（期望 0）
+s.timeout=超时：{0} 秒内没有退出，已强制结束（进程看起来卡住了）
+s.artifact=截图产物
+s.missing=缺少产物
+s.logok=日志里有 "SMOKE OK" 与后端标记
+s.logbad=日志里没有找到 SMOKE OK / 后端标记
+s.logmiss=没有生成日志文件
+s.detached=脱离控制台启动（ShellExecute，等价于资源管理器双击：不继承任何标准句柄）
+s.detached.ok=独立启动也通过：日志里 SMOKE OK，且 stdout/stderr 原本缺失={0}
+s.detached.bad=独立启动没有在 {0} 秒内写出 SMOKE OK
+s.summary=冒烟结果
+s.pass=PASS
+s.fail=FAIL
+s.allpass=全部通过：onefile / onedir 在干净 PATH 下都能跑
+s.somefail=有失败项，见上面
+s.timing=冷启动耗时（进程启动 → 主窗口句柄出现）
+s.timing.row=第 {0} 次：{1} 毫秒
+s.timing.median=中位数：{0} 毫秒（3 次：{1}）
+s.window=窗口取证：正常启动（不带参数），等窗口出现后截屏
+s.window.ok=窗口已显示：标题 "{0}"，{1}x{2}，句柄 {3}
+s.window.bad=窗口没有出现（{0} 秒内没有主窗口句柄）
+s.window.saved=截屏已保存：{0}（{1} 个不同颜色，非空白判定 {2}）
+s.window.blank=截屏几乎是纯色，判定为空白
+s.skip=跳过（没找到构建产物，先跑 build_exe.ps1）
+s.keep=临时目录保留在：{0}
+s.cleaned=临时目录已删除：{0}
+s.cleanedall=临时目录已全部删除（本次共 {0} 个）
+s.stale=另外清掉了 {0} 个上次构建残留的临时目录
+s.zero.ok=零残留：没有遗留的 CardStudio 进程
+s.zero.bad=零残留断言失败，仍有 CardStudio 进程在跑
+
+# ---------------------------------------------------------------------------
+# build\BUILD-INFO.txt 的标题（字段名保持 ASCII，机器/人都好读）
+# ---------------------------------------------------------------------------
+i.title=CardStudio 构建信息
+i.footer=本文件由 tools\build_exe.ps1 自动生成；build\ 目录只保留最终产物与本文件。
