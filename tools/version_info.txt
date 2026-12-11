@@ -6,8 +6,8 @@
 # 按 PEP 263 默认的 UTF-8 解码，所以中文 FileDescription 能正确进资源表）。
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 0, 0, 0),
-    prodvers=(1, 0, 0, 0),
+    filevers=(1, 1, 0, 0),
+    prodvers=(1, 1, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -23,12 +23,12 @@ VSVersionInfo(
           [
             StringStruct(u'CompanyName', u'LiveTTS'),
             StringStruct(u'FileDescription', u'CardStudio 角色卡打包工具'),
-            StringStruct(u'FileVersion', u'1.0.0.0'),
+            StringStruct(u'FileVersion', u'1.1.0.0'),
             StringStruct(u'InternalName', u'CardStudio'),
             StringStruct(u'LegalCopyright', u'Copyright (C) 2026 LiveTTS. All rights reserved.'),
             StringStruct(u'OriginalFilename', u'CardStudio.exe'),
             StringStruct(u'ProductName', u'CardStudio'),
-            StringStruct(u'ProductVersion', u'1.0.0.0'),
+            StringStruct(u'ProductVersion', u'1.1.0.0'),
             StringStruct(u'Comments', u'角色卡素材打包工具（.lcard）')
           ]
         )

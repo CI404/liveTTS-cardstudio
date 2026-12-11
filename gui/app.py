@@ -40,18 +40,21 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 import tkinter as tk  # noqa: E402
-from tkinter import messagebox, ttk  # noqa: E402
+from tkinter import ttk  # noqa: E402
 
 from gui import theme  # noqa: E402
 from gui import widgets  # noqa: E402
 from gui.guide import AUTO_STEPS, MINIMAL_TREE, PREPARE_NOTES  # noqa: E402
 from gui.inspect_tab import InspectTab  # noqa: E402
 from gui.pack_tab import PackTab  # noqa: E402
+# 二级向导模块显式导入：tools/build_exe.ps1 的 hidden-import 列表里没有 gui.wizard，
+# 而本任务不能改 tools/；显式导入让 PyInstaller 一定会把它打进 EXE。
+from gui.wizard import PackWizard  # noqa: E402,F401
 from gui.screenshot import capture_window_png  # noqa: E402
 from gui.widgets import GhostButton, Pill, SegmentedTabs  # noqa: E402
 
 APP_TITLE = "CardStudio — 角色卡打包工具"
-VERSION = "0.1 (T3)"
+VERSION = "1.1"
 
 
 # ---------------------------------------------------------------------------
@@ -349,7 +352,7 @@ class CardStudioApp(tk.Tk):
         菜单项与命令保持原样（选择素材文件夹 / 打开 .lcard / 退出 / 素材清单 / 关于）。
         """
         file_menu = tk.Menu(self, tearoff=False)
-        file_menu.add_command(label="选择素材文件夹…", command=self.pack_tab.choose_folder)
+        file_menu.add_command(label="开始打包…", command=self.pack_tab.open_wizard)
         file_menu.add_command(label="打开 .lcard…", command=self.inspect_tab.choose_file)
         file_menu.add_separator()
         file_menu.add_command(label="退出", command=self._on_close)
@@ -413,7 +416,18 @@ class CardStudioApp(tk.Tk):
 
     def switch_to_pack(self) -> None:
         self.notebook.select(self.pack_tab)
-        self.set_status("已切到「打包」页：选择素材文件夹后会自动校验。")
+        self.set_status("已切到「打包」页：点「开始打包」打开 5 步向导，按步骤走完即出包。")
+
+    def refresh_inspect(self, out_path: str) -> None:
+        """打包复校完成后，把主窗口「体检」页刷成刚出炉的产物。
+
+        需求：关掉向导后「体检」页要已经是新产物 —— 所以不等用户关窗，
+        产物复校一完成就异步体检它（token 机制保证旧请求会被新请求覆盖）。
+        """
+        try:
+            self.inspect_tab.load_path(out_path)
+        except Exception:  # noqa: BLE001 - 刷新失败不能影响打包结论
+            traceback.print_exc()
 
     def show_guide_dialog(self) -> None:
         if getattr(self, "_guide_dialog", None) is not None:
@@ -437,25 +451,43 @@ class CardStudioApp(tk.Tk):
         self._guide_dialog = GuideDialog(self, title="最小素材清单", text=text)
 
     def _show_about(self) -> None:
-        messagebox.showinfo(
-            "关于 CardStudio",
-            f"CardStudio 图形界面 v{VERSION}\n\n"
-            f"后端：{self.backend_note}\n"
-            f"样例目录：{self.samples_dir}\n\n"
-            "本程序只在本机读写文件，不联网。",
-            parent=self,
+        widgets.show_info(
+            self,
+            title="关于 CardStudio",
+            message=(
+                f"CardStudio 图形界面 v{VERSION}\n\n"
+                f"后端：{self.backend_note}\n"
+                f"样例目录：{self.samples_dir}\n\n"
+                "本程序只在本机读写文件，不联网。"
+            ),
         )
 
     def _on_close(self) -> None:
         busy = self.pack_tab.is_busy or self.inspect_tab.is_busy
         if busy and not self.smoke:
-            if not messagebox.askyesno(
-                "仍在处理",
-                "正在校验 / 打包 / 体检，确定要退出吗？\n"
-                "中途退出可能留下不完整的产物文件。",
-                parent=self,
+            if not widgets.confirm(
+                self,
+                title="仍在处理",
+                message=(
+                    "正在校验 / 打包 / 体检，确定要退出吗？\n"
+                    "中途退出可能留下不完整的产物文件。"
+                ),
+                yes_text="退出",
+                no_text="取消",
             ):
                 return
+        # 向导是 transient + grab_set 的二级窗口，主窗口退出前必须一起收掉，
+        # 否则打包任务还在跑、窗口没了，回调会打到已销毁的控件上。
+        wizard = self.pack_tab.wizard
+        if wizard is not None:
+            try:
+                wizard.close(force=True)
+            except tk.TclError:
+                pass
+        try:
+            self.pack_tab.shutdown()
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
         self.destroy()
 
     # ---- 冒烟 ---------------------------------------------------------
@@ -465,9 +497,10 @@ class CardStudioApp(tk.Tk):
         return bool(self._smoke_ok)
 
     def start_smoke(self, *, screenshot: str = "", do_pack: bool = False, cancel: bool = False) -> None:
-        """无人值守冒烟：填数据 → 等异步任务 → 截图 → 退出。
+        """无人值守冒烟：填数据 → 打开向导 → 自动走完 → 截图 → 退出。
 
         时序全部用 after 串起来，不 sleep，能真实验证线程/队列/UI 刷新路径。
+        向导是模态二级窗口，所以每一步都要显式 ``update()`` 才能截到子窗口。
         """
         self.smoke = True
         self._smoke_do_pack = bool(do_pack)
@@ -481,11 +514,54 @@ class CardStudioApp(tk.Tk):
         self._smoke_ok = True
         self._smoke_errors: list[str] = []
         self._smoke_deadline = time.monotonic() + 25.0
+        self._smoke_reported = False
+        self._smoke_started = False
+        self._smoke_watchdog_after = None
+        self._smoke_aborted = False
+        # 看门狗：卡死要自己暴露，而不是挂在那里等超时杀进程。
+        self._smoke_watchdog_after = self.after(20000, self._smoke_watchdog)
         # 启动截图必须先于"填数据"完成：首帧布局在慢机器上要 ~0.5s，
         # 所以给 _smoke_fill 留足间隔（只改节奏，不改任何输出文本）。
         self.after(150, self._smoke_initial_shot)
         self.after(700, self._smoke_fill)
         self.after(1400, self._smoke_after_fill)
+
+    def _smoke_cancel_watchdog(self) -> None:
+        if self._smoke_watchdog_after is not None:
+            try:
+                self.after_cancel(self._smoke_watchdog_after)
+            except (tk.TclError, ValueError):
+                pass
+            self._smoke_watchdog_after = None
+
+    def _smoke_watchdog(self) -> None:
+        self._smoke_watchdog_after = None
+        wizard = self.pack_tab.wizard
+        step = getattr(wizard, "step", -1) if wizard is not None else -1
+        print(f"[smoke] WATCHDOG TIMEOUT at step={step}")
+        self._smoke_fail("看门狗超时：流程 20 秒内没有结束（疑似界面卡死）")
+        self._smoke_abort()
+
+    def _smoke_abort(self) -> None:
+        if self._smoke_aborted:
+            return
+        self._smoke_aborted = True
+        print("[smoke] SMOKE FAILED")
+        try:
+            self.pack_tab.close_wizard()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.pack_tab.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+        for path in self._smoke_temp_dirs:
+            shutil.rmtree(path, ignore_errors=True)
+        self._smoke_temp_dirs = []
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
 
     def _smoke_fail(self, message: str) -> None:
         self._smoke_ok = False
@@ -515,7 +591,9 @@ class CardStudioApp(tk.Tk):
 
         真 core 打 5 KB 的 samples 只要几十毫秒，150 ms 后请求取消时早就打完了
         —— 那不是取消逻辑的锅，是夹具太小。这里复制一份 minimal-src 再塞进
-        一批 64 KB 的不可压缩文件，让打包持续足够久，取消回调才有机会生效。
+        8 个 8 MB 的大文件，让打包持续足够久、取消回调能生效；**故意不用几百个
+        小文件**：那会给校验器制造几百条 I4001，界面要渲染几百行 issue，反而把
+        「取消路径」测成「渲染压力测试」，把界面卡死。
         """
         source = Path(self._smoke_folder())
         root = Path(tempfile.mkdtemp(prefix="cardstudio-cancel-src-"))
@@ -524,12 +602,12 @@ class CardStudioApp(tk.Tk):
         shutil.copytree(source, card)
         bulk = card / "live2d" / "textures" / "_bulk"
         bulk.mkdir(parents=True, exist_ok=True)
-        payload = os.urandom(64 * 1024)
-        for index in range(600):
-            (bulk / f"bulk_{index:04d}.bin").write_bytes(payload)
+        payload = os.urandom(8 * 1024 * 1024)
+        for index in range(8):
+            (bulk / f"bulk_{index:02d}.bin").write_bytes(payload)
         print(
-            f"[smoke] 取消测试素材：{card}（追加 600 个 64 KB 文件，"
-            f"约 {600 * 64 / 1024:.0f} MB）"
+            f"[smoke] 取消测试素材：{card}（追加 8 个 8 MB 文件，"
+            f"约 {8 * 8:.0f} MB）"
         )
         return str(card)
 
@@ -564,7 +642,18 @@ class CardStudioApp(tk.Tk):
                     out_path.unlink()
                 except FileNotFoundError:
                     pass
-            self.pack_tab.apply_smoke_data(folder=folder, out_path=str(out_path))
+
+            # 向导第 1/2 步是两个独立来源：整根素材目录拆成 live2d/ 与 vits/
+            # 分别在第 1、2 步选中，专门走一遍「组装临时目录」的路径。
+            voice_dir = None
+            base = Path(folder)
+            if (base / "live2d").is_dir() and (base / "vits").is_dir():
+                voice_dir = str(base / "vits")
+                folder = str(base / "live2d")
+
+            self.pack_tab.apply_smoke_data(
+                folder=folder, voice_dir=voice_dir, out_path=str(out_path)
+            )
             lcard = Path(self.samples_dir) / "minimal.lcard"
             if lcard.is_file():
                 self.inspect_tab.load_path(str(lcard))
@@ -580,6 +669,33 @@ class CardStudioApp(tk.Tk):
                 f"[smoke] 已填数据：素材文件夹={folder}，ID=minimal，名字=最小测试卡，"
                 f"输出={out_path}"
             )
+            print(
+                "[smoke] 向导素材：外观="
+                f"{folder}，语音={voice_dir or '（第 1 步目录自带 vits/）'}"
+            )
+            # 打开二级向导：第 1 步已经预填好，直接显示识别结果。
+            self.pack_tab.open_wizard()
+            wizard = self.pack_tab.wizard
+            if wizard is None:
+                self._smoke_fail("打包向导没有打开")
+                return
+            print(
+                "[smoke] 向导已打开："
+                f"第 {wizard.step} / 5 步，标题={wizard.title()!r}"
+            )
+            try:
+                wizard.update_idletasks()
+                gx, gy = wizard.winfo_x(), wizard.winfo_y()
+                gw, gh = wizard.winfo_width(), wizard.winfo_height()
+                sw, sh = wizard.winfo_screenwidth(), wizard.winfo_screenheight()
+                inside = gx >= 0 and gy >= 0 and gx + gw <= sw and gy + gh <= sh
+            except tk.TclError:
+                gx = gy = gw = gh = sw = sh = 0
+                inside = False
+            print(
+                f"[smoke] 向导几何：pos=({gx},{gy}) size={gw}x{gh}，"
+                f"屏幕={sw}x{sh}，在屏内={inside}"
+            )
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
             self._smoke_fail(f"填充数据异常：{exc!r}")
@@ -593,15 +709,8 @@ class CardStudioApp(tk.Tk):
             f"importable={report.get('importable')}"
         )
 
-    def _smoke_after_fill(self) -> None:
-        if self.pack_tab.is_busy or self.inspect_tab.is_busy:
-            if time.monotonic() < self._smoke_deadline:
-                self.after(120, self._smoke_after_fill)
-                return
-            self._smoke_fail("等待校验/体检完成超时")
-            self._smoke_finish()
-            return
-
+    def _smoke_print_main_state(self) -> None:
+        """向导走到第 4 步（素材已组装并校验）后打印旧的几行主窗口状态。"""
         print("[smoke] 打包页：" + self._smoke_counts_text(self.pack_tab.issues))
         print("[smoke] 打包页结论：" + self.pack_tab.issues.verdict_text())
         print(f"[smoke] 打包按钮：{self.pack_tab.pack_btn.cget('text')!r}，"
@@ -609,32 +718,118 @@ class CardStudioApp(tk.Tk):
         print("[smoke] 体检页：" + self._smoke_counts_text(self.inspect_tab.issues))
         print("[smoke] 体检页结论：" + self.inspect_tab.issues.verdict_text())
 
-        if self._smoke_do_pack:
-            print("[smoke] 触发打包流程（需要 clean 情景或可导入素材）…")
-            self.pack_tab.start_pack()
-            if self._smoke_cancel:
-                self.after(150, self._smoke_request_cancel)
-            else:
-                # 打包中截一张：证明子线程打包时主线程仍在刷新进度条。
-                self.after(100, self._smoke_pack_progress_shot)
-            self.after(200, self._smoke_wait_pack)
-        else:
-            self.after(150, self._smoke_capture_main)
+    def _smoke_step_report(self, step: int) -> None:
+        wizard = self.pack_tab.wizard
+        if wizard is None:
+            return
+        state = wizard.smoke_state()
+        print(
+            f"[smoke] 向导：第 {step} / 5 步（{state['title']}），"
+            f"下一步 {state['next_text']!r}，state={state['next_state']}，"
+            f"上一步 state={state['prev_state']}"
+        )
+
+    def _smoke_after_fill(self) -> None:
+        """向导驱动：1 → 2 → 3 → 4（等组装+校验）→ 打印主窗口状态 → 5 打包。"""
+        if self._smoke_aborted:
+            return
+        if self.inspect_tab.is_busy:
+            if time.monotonic() < self._smoke_deadline:
+                self.after(120, self._smoke_after_fill)
+                return
+            self._smoke_fail("等待体检完成超时")
+            self._smoke_finish()
+            return
+        wizard = self.pack_tab.wizard
+        if wizard is None:
+            self._smoke_fail("打包向导没有打开")
+            self._smoke_finish()
+            return
+        if self.pack_tab.is_busy:
+            # 第 4 步的组装/校验在后台跑，等它出结果再继续。
+            if time.monotonic() < self._smoke_deadline:
+                self.after(120, self._smoke_after_fill)
+                return
+            self._smoke_fail("等待素材组装/校验完成超时")
+            self._smoke_finish()
+            return
+
+        step = wizard.step
+        if step in (1, 2, 3):
+            self._smoke_step_report(step)
+            self._smoke_wizard_shot(f"wizard-step{step}")
+            ok, reason = wizard.smoke_try_next()
+            if not ok:
+                self._smoke_fail(f"向导第 {step} 步不能继续：{reason}")
+                self._smoke_finish()
+                return
+            self.after(80, self._smoke_after_fill)
+            return
+
+        if step == 4:
+            if not self._smoke_reported:
+                self._smoke_print_main_state()
+                self._smoke_reported = True
+            self._smoke_wizard_shot("wizard-step4")
+            self._smoke_step_report(4)
+            if not self._smoke_do_pack:
+                self._smoke_close_wizard()
+                self.after(150, self._smoke_capture_main)
+                return
+            ok, reason = wizard.smoke_try_next()
+            if not ok:
+                self._smoke_fail("向导第 4 步不能继续：" + reason)
+                self._smoke_finish()
+                return
+            self.after(80, self._smoke_after_fill)
+            return
+
+        if step == 5:
+            if not self._smoke_reported:
+                self._smoke_print_main_state()
+                self._smoke_reported = True
+            if not self._smoke_started:
+                self._smoke_wizard_shot("wizard-step5")
+                self._smoke_step_report(5)
+                print("[smoke] 触发打包流程（需要 clean 情景或可导入素材）…")
+                ok, reason = wizard.smoke_try_next()
+                if not ok:
+                    self._smoke_fail("向导第 5 步不能开始打包：" + reason)
+                    self._smoke_finish()
+                    return
+                self._smoke_started = True
+                if self._smoke_cancel:
+                    self.after(150, self._smoke_request_cancel)
+                else:
+                    # 打包中截一张：证明子线程打包时主线程仍在刷新进度条。
+                    self.after(100, self._smoke_pack_progress_shot)
+                self.after(200, self._smoke_wait_pack)
+                return
+            self.after(120, self._smoke_after_fill)
+            return
+
+        # 结果页已经出现（正常不会走到这里）
+        self.after(120, self._smoke_after_fill)
 
     def _smoke_pack_progress_shot(self) -> None:
         try:
             if not self.pack_tab.is_busy:
                 print("[smoke] 打包结束太快，没截到进行中的进度")
                 return
-            self.update_idletasks()
-            self.update()
+            wizard = self.pack_tab.wizard
+            if wizard is not None:
+                wizard.update_idletasks()
+                wizard.update()
             print(
                 "[smoke] 打包中："
                 + str(self.pack_tab.progress_info.cget("text"))
                 + "；取消按钮 state="
                 + str(self.pack_tab.cancel_btn.state())
             )
-            self._smoke_take_shot("packing")
+            if wizard is not None:
+                self._smoke_shot_window(wizard, "packing")
+            else:
+                self._smoke_take_shot("packing")
         except tk.TclError as exc:
             self._smoke_fail(f"打包中截图异常：{exc!r}")
 
@@ -659,15 +854,13 @@ class CardStudioApp(tk.Tk):
         if self._smoke_ok:
             print("[smoke] 取消路径验证通过")
 
-    def _smoke_take_shot(self, suffix: str = "") -> str:
-        """抓一张窗口截图；suffix 非空时命名为 xxx-suffix.png。"""
+    def _smoke_shot_window(self, window, suffix: str = "") -> str:
+        """抓指定窗口的截图；suffix 非空时命名为 xxx-suffix.png。"""
         base = Path(self._smoke_screenshot)
         path = str(base if not suffix else base.with_name(f"{base.stem}-{suffix}{base.suffix}"))
-        if not path:
-            return ""
         try:
             base.parent.mkdir(parents=True, exist_ok=True)
-            ok, message = capture_window_png(self.winfo_id(), path)
+            ok, message = capture_window_png(window.winfo_id(), path)
         except Exception as exc:  # noqa: BLE001
             ok, message = False, f"异常：{exc!r}"
         exists = Path(path).is_file()
@@ -677,8 +870,38 @@ class CardStudioApp(tk.Tk):
             self._smoke_fail("截图失败：" + message)
         return path
 
+    def _smoke_take_shot(self, suffix: str = "") -> str:
+        """抓一张主窗口截图；suffix 非空时命名为 xxx-suffix.png。"""
+        return self._smoke_shot_window(self, suffix)
+
+    def _smoke_wizard_shot(self, suffix: str) -> str:
+        wizard = self.pack_tab.wizard
+        if wizard is None:
+            return ""
+        try:
+            wizard.update_idletasks()
+            wizard.update()
+        except tk.TclError:
+            pass
+        return self._smoke_shot_window(wizard, suffix)
+
+    def _smoke_close_wizard(self) -> None:
+        wizard = self.pack_tab.wizard
+        if wizard is not None:
+            try:
+                wizard.close(force=True)
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+        try:
+            self.update_idletasks()
+        except tk.TclError:
+            pass
+
     def _smoke_capture_main(self) -> None:
         """截主界面 + 展开第一条建议后的界面，证明 hint 不是直接堆在列表里。"""
+        if self._smoke_aborted:
+            return
+        self._smoke_close_wizard()
         try:
             self.notebook.select(self.pack_tab)
             self.update_idletasks()
@@ -748,7 +971,13 @@ class CardStudioApp(tk.Tk):
         self.after(120, self._smoke_finish)
 
     def _smoke_wait_pack(self) -> None:
-        if self.pack_tab.is_busy or getattr(self.pack_tab, "_done_dialog_open", False):
+        if self._smoke_aborted:
+            return
+        wizard = self.pack_tab.wizard
+        result_ready = bool(
+            self._smoke_cancel or wizard is None or getattr(wizard, "result_shown", False)
+        )
+        if self.pack_tab.is_busy or not result_ready:
             if time.monotonic() < self._smoke_deadline:
                 self.after(150, self._smoke_wait_pack)
                 return
@@ -758,6 +987,7 @@ class CardStudioApp(tk.Tk):
 
         if self._smoke_cancel:
             self._smoke_report_cancel()
+            self._smoke_close_wizard()
             self.after(150, self._smoke_capture_main)
             return
 
@@ -777,9 +1007,32 @@ class CardStudioApp(tk.Tk):
             print("[smoke] 产物复校：" + self._smoke_counts_text(self.pack_tab.issues))
             print("[smoke] 产物复校结论：" + self.pack_tab.issues.verdict_text())
         print(f"[smoke] 进度信息：{self.pack_tab.progress_info.cget('text')}")
+        if wizard is not None:
+            print(
+                "[smoke] 向导结果页："
+                + ("已显示（✓ 打包成功）" if wizard.result_shown else "未显示")
+            )
+            self._smoke_wizard_shot("wizard-result")
+            self._smoke_close_wizard()
+        self.after(150, self._smoke_after_close)
+
+    def _smoke_after_close(self) -> None:
+        """关掉向导后确认主窗口「体检」页已经刷成新产物。"""
+        if self.inspect_tab.is_busy:
+            if time.monotonic() < self._smoke_deadline:
+                self.after(120, self._smoke_after_close)
+                return
+            self._smoke_fail("等待体检页刷新超时")
+            self._smoke_finish()
+            return
+        print("[smoke] 向导关闭后体检页：" + self._smoke_counts_text(self.inspect_tab.issues))
+        print("[smoke] 向导关闭后结论：" + self.inspect_tab.issues.verdict_text())
         self.after(150, self._smoke_capture_main)
 
     def _smoke_finish(self) -> None:
+        if self._smoke_aborted:
+            return
+        self._smoke_cancel_watchdog()
         try:
             self.update_idletasks()
             self.update()
@@ -789,9 +1042,14 @@ class CardStudioApp(tk.Tk):
         self.after(250, self._smoke_quit)
 
     def _smoke_quit(self) -> None:
+        self._smoke_cancel_watchdog()
         for path in self._smoke_temp_dirs:
             shutil.rmtree(path, ignore_errors=True)
         self._smoke_temp_dirs = []
+        try:
+            self.pack_tab.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self.destroy()
         except tk.TclError:

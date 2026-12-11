@@ -88,6 +88,35 @@ def font_of(widget: tk.Misc, spec) -> tkfont.Font:
     return cached
 
 
+def fit_text(font: tkfont.Font, text: str, max_width: int) -> str:
+    """把文字压到 ``max_width`` 内：超长就截断并补 ``…``。
+
+    Canvas 控件按实际宽度绘制，容器被压窄时文字必须跟着收，否则会画出
+    Canvas 边界被裁掉（用户看到的「圆角缺一角 / 文字被切」）。
+    """
+    text = str(text)
+    try:
+        max_width = int(max_width)
+    except (TypeError, ValueError):
+        return text
+    if max_width <= 0:
+        return ""
+    try:
+        if font.measure(text) <= max_width:
+            return text
+        ellipsis = "…"
+        low, high = 0, len(text)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if font.measure(text[:mid] + ellipsis) <= max_width:
+                low = mid
+            else:
+                high = mid - 1
+        return (text[:low] + ellipsis) if low else ellipsis
+    except tk.TclError:
+        return text
+
+
 def surface_of(widget: tk.Misc) -> str:
     """取父控件底色，让自绘控件的圆角外圈和卡片底色一致（不留灰角）。"""
     try:
@@ -336,29 +365,43 @@ class _CanvasButton(tk.Canvas):
 
     def _redraw(self) -> None:
         try:
-            width = max(self.winfo_width(), self.winfo_reqwidth())
-            height = max(self.winfo_height(), self.winfo_reqheight())
+            width = self.winfo_width()
+            height = self.winfo_height()
+            if width <= 1:
+                width = self.winfo_reqwidth()
+            if height <= 1:
+                height = self.winfo_reqheight()
         except tk.TclError:
             return
         self.delete("all")
         if width <= 2 or height <= 2:
             return
         fill, fg, border = self._palette()
-        radius = min(self._radius, height / 2.0)
+        # smooth=True 的样条在圆角处会外溢 1~2px（150% DPI 同比放大），
+        # Canvas 会硬裁自己的边界 → 圆角两端像被削平。向内缩 inset，给外溢留余量。
+        inset = float(theme.px(2))
+        if width <= 2 * inset + 2 or height <= 2 * inset + 2:
+            inset = 1.0
+        radius = min(self._radius, max(1.0, (height - 2 * inset) / 2.0))
         self.create_polygon(
-            rounded_rect_points(0.5, 0.5, width - 0.5, height - 0.5, radius),
+            rounded_rect_points(
+                inset, inset, width - inset, height - inset, radius
+            ),
             smooth=True,
             fill=fill,
             outline=border,
             width=1,
         )
         dy = 1 if (self._pressed and self._enabled) else 0
+        text = fit_text(font_of(self, self._font), self._text, width - 2 * theme.px(4))
         self.create_text(
-            width / 2.0, height / 2.0 + dy, text=self._text, fill=fg, font=self._font
+            width / 2.0, height / 2.0 + dy, text=text, fill=fg, font=self._font
         )
 
     def _sync_width(self) -> None:
-        width = font_of(self, self._font).measure(self._text) + 2 * self._padx
+        # + 2*inset：绘制时向内缩了，宽度必须补回来，否则文字会贴边。
+        inset = theme.px(2)
+        width = font_of(self, self._font).measure(self._text) + 2 * self._padx + 2 * inset
         self.configure(width=max(theme.px(40), width))
 
     def _sync_cursor(self) -> None:
@@ -547,25 +590,38 @@ class Pill(tk.Canvas):
 
     def _redraw(self) -> None:
         try:
-            width = max(self.winfo_width(), self.winfo_reqwidth())
-            height = max(self.winfo_height(), self.winfo_reqheight())
+            width = self.winfo_width()
+            height = self.winfo_height()
+            if width <= 1:
+                width = self.winfo_reqwidth()
+            if height <= 1:
+                height = self.winfo_reqheight()
         except tk.TclError:
             return
         self.delete("all")
         if width <= 2 or height <= 2:
             return
         fg, fill, border = self._current()
+        inset = float(theme.px(2))
+        if width <= 2 * inset + 2 or height <= 2 * inset + 2:
+            inset = 1.0
+        radius = max(1.0, (height - 2 * inset) / 2.0)
         self.create_polygon(
-            rounded_rect_points(0.5, 0.5, width - 0.5, height - 0.5, height / 2.0),
+            rounded_rect_points(
+                inset, inset, width - inset, height - inset, radius
+            ),
             smooth=True,
             fill=fill,
             outline=border,
             width=1,
         )
-        self.create_text(width / 2.0, height / 2.0, text=self._text, fill=fg, font=self._font)
+        text = fit_text(font_of(self, self._font), self._text, width - 2 * theme.px(3))
+        self.create_text(width / 2.0, height / 2.0, text=text, fill=fg, font=self._font)
 
     def _sync_width(self) -> None:
-        width = font_of(self, self._font).measure(self._text) + 2 * self._padx
+        # 与 Pill 同理：绘制时向内缩 inset，宽度要补回来。
+        inset = theme.px(2)
+        width = font_of(self, self._font).measure(self._text) + 2 * self._padx + 2 * inset
         self.configure(width=max(theme.px(18), width))
 
     # -- 事件 / 接口 -----------------------------------------------------
@@ -949,26 +1005,31 @@ class SlimProgress(tk.Canvas):
 
     def _redraw(self) -> None:
         try:
-            width = max(self.winfo_width(), self.winfo_reqwidth())
-            height = max(self.winfo_height(), self.winfo_reqheight())
+            width = self.winfo_width()
+            height = self.winfo_height()
+            if width <= 4:
+                width = self.winfo_reqwidth()
+            if height <= 4:
+                height = self.winfo_reqheight()
         except tk.TclError:
             return
         self.delete("all")
         if width <= 4 or height <= 4:
             return
-        radius = height / 2.0
+        inset = 1.0
+        radius = max(1.0, height / 2.0 - inset)
         self.create_polygon(
-            rounded_rect_points(0, 0, width, height, radius),
+            rounded_rect_points(inset, inset, width - inset, height - inset, radius),
             smooth=True,
             fill=theme.PANEL_2,
             outline="",
         )
         frac = 0.0 if self._maximum <= 0 else max(0.0, min(1.0, self._value / self._maximum))
-        fill_w = width * frac
-        if fill_w >= 1.0:
-            fill_w = max(fill_w, min(width, radius * 2.0))
+        fill_w = min(width - inset, max(inset + 1.0, width * frac))
+        if frac > 0.0 and fill_w >= 1.0:
+            fill_w = max(fill_w, min(width - inset, inset + radius * 2.0))
             self.create_polygon(
-                rounded_rect_points(0, 0, fill_w, height, radius),
+                rounded_rect_points(inset, inset, fill_w, height - inset, radius),
                 smooth=True,
                 fill=theme.ACCENT,
                 outline="",
@@ -1091,10 +1152,191 @@ class DarkEntry(tk.Frame):
         self.entry.select_range(start, end)
 
 
+# ---------------------------------------------------------------------------
+# 深色模态对话框（替代系统 messagebox）
+# ---------------------------------------------------------------------------
+
+
+class MessageDialog(tk.Toplevel):
+    """深色确认 / 提示框：替代浅色的 ``tkinter.messagebox``。
+
+    用法::
+
+        dialog = MessageDialog(parent, title=..., message=...)
+        parent.wait_window(dialog)
+        if dialog.result: ...
+
+    为什么不用 messagebox：Windows 的 messagebox 由系统绘制（白标题栏 + 灰底），
+    压在深色向导上既刺眼、又会在用户截图里被误认成"别的程序"。本类沿用
+    RoundedCard + 主题色，并且严格处理全局 grab：打开时接管，关闭时还给原持有者。
+    """
+
+    def __init__(
+        self,
+        parent,
+        *,
+        title: str,
+        message: str,
+        yes_text: str = "确定",
+        no_text: str = "取消",
+        info_only: bool = False,
+    ):
+        super().__init__(parent)
+        self.result = False
+        self._closed = False
+        self._prev_grab = None
+
+        self.withdraw()
+        self.title(title)
+        self.configure(bg=theme.BG)
+        self.transient(parent)
+        self.resizable(False, False)
+
+        card = RoundedCard(self, surface=theme.BG, pad=(20, 16))
+        card.pack(fill="both", expand=True, padx=theme.px(12), pady=theme.px(12))
+        body = card.body
+        body.grid_columnconfigure(0, weight=1)
+
+        tk.Label(
+            body, text=title, bg=theme.PANEL, fg=theme.TEXT, font=theme.H2, anchor="w",
+            justify="left",
+        ).grid(row=0, column=0, sticky="ew")
+        tk.Label(
+            body, text=message, bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.BODY,
+            anchor="w", justify="left", wraplength=theme.px(420),
+        ).grid(row=1, column=0, sticky="ew", pady=(theme.px(8), 0))
+
+        buttons = tk.Frame(body, bg=theme.PANEL)
+        buttons.grid(row=2, column=0, sticky="ew", pady=(theme.px(16), 0))
+        if info_only:
+            PrimaryButton(
+                buttons, text=yes_text, command=self._yes, height=34, padx=18
+            ).pack(side="right")
+        else:
+            GhostButton(
+                buttons, text=no_text, command=self._no, height=34, padx=16
+            ).pack(side="right")
+            PrimaryButton(
+                buttons, text=yes_text, command=self._yes, height=34, padx=18
+            ).pack(side="right", padx=(0, theme.px(8)))
+
+        self.bind("<Escape>", lambda _e: self._no())
+        self.bind("<Return>", lambda _e: self._yes())
+        self.update_idletasks()
+        self._center(parent)
+        self._take_grab()
+        try:
+            self.deiconify()
+            self.focus_set()
+        except tk.TclError:
+            pass
+        self.bind("<Map>", lambda _e: apply_dark_titlebar(self), add="+")
+
+    def _center(self, parent) -> None:
+        width = max(self.winfo_reqwidth(), theme.px(360))
+        height = self.winfo_reqheight()
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        try:
+            parent_w = parent.winfo_width()
+            parent_h = parent.winfo_height()
+            parent_x = parent.winfo_rootx()
+            parent_y = parent.winfo_rooty()
+        except tk.TclError:
+            parent_w = parent_h = 0
+            parent_x = parent_y = 0
+        if parent_w > theme.px(80) and parent_h > theme.px(60):
+            x = parent_x + max(0, (parent_w - width) // 2)
+            y = parent_y + max(0, (parent_h - height) // 3)
+        else:
+            x = max(0, (screen_w - width) // 2)
+            y = max(0, (screen_h - height) // 3)
+        x = min(max(0, x), max(0, screen_w - width))
+        y = min(max(0, y), max(0, screen_h - height))
+        self.geometry(f"{width}x{height}+{x}+{y}")
+
+    def _take_grab(self) -> None:
+        try:
+            current = self.grab_current()
+        except tk.TclError:
+            return
+        if current is not None and current is not self:
+            self._prev_grab = current
+            try:
+                current.grab_release()
+            except tk.TclError:
+                pass
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+
+    def _yes(self) -> None:
+        self.result = True
+        self.close()
+
+    def _no(self) -> None:
+        self.result = False
+        self.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self.grab_current() is self:
+                self.grab_release()
+        except tk.TclError:
+            pass
+        prev = self._prev_grab
+        self._prev_grab = None
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+        if prev is not None:
+            try:
+                if prev.winfo_exists():
+                    prev.grab_set()
+                    prev.lift()
+            except tk.TclError:
+                pass
+
+
+def confirm(
+    parent,
+    *,
+    title: str,
+    message: str,
+    yes_text: str = "确定",
+    no_text: str = "取消",
+) -> bool:
+    """同步确认框：返回用户是否点了 yes（深色，不碰系统 messagebox）。"""
+    dialog = MessageDialog(
+        parent, title=title, message=message, yes_text=yes_text, no_text=no_text
+    )
+    try:
+        parent.wait_window(dialog)
+    except tk.TclError:
+        return False
+    return bool(dialog.result)
+
+
+def show_info(parent, *, title: str, message: str, button_text: str = "知道了") -> None:
+    dialog = MessageDialog(
+        parent, title=title, message=message, yes_text=button_text, info_only=True
+    )
+    try:
+        parent.wait_window(dialog)
+    except tk.TclError:
+        pass
+
+
 __all__ = [
     "rounded_rect_points",
     "apply_dark_titlebar",
     "set_enabled",
+    "fit_text",
     "card_title",
     "RoundedCard",
     "PrimaryButton",
@@ -1105,4 +1347,7 @@ __all__ = [
     "Segmented",
     "SlimProgress",
     "DarkEntry",
+    "MessageDialog",
+    "confirm",
+    "show_info",
 ]

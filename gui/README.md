@@ -17,11 +17,12 @@ $py='D:\VITS更新计划\4_训练工具\vits-upgrade\.venv\Scripts\python.exe'
 
 | 文件 | 职责 |
 |---|---|
-| `app.py` | 主窗口、后端选择（core → mock）、高 DPI/中文字体、顶栏（logo + 菜单入口）、`--smoke` |
-| `pack_tab.py` | 打包页：自动校验、ID 实时校验、线程打包、字节进度、取消、完成对话框 |
+| `app.py` | 主窗口、后端选择（core → mock）、高 DPI/中文字体、顶栏（logo + 菜单入口）、`--smoke` 与向导驱动 |
+| `pack_tab.py` | 打包页（向导入口 + 最近结果）；外观/语音识别、临时目录组装（硬链接优先）、校验、打包、复校、取消 |
+| `wizard.py` | 二级向导窗口：顶部横排 5 步步骤条 + 每步内容 + 关闭确认；多个 `model3.json` 的深色选择框 |
 | `inspect_tab.py` | 体检页：inspect、文件信息、解包、`importable`/`ok` 双轨结论 |
 | `issues_view.py` | 唯一的 issue 渲染控件（两页共用），error→warning→info / code 升序 / hint 折叠 |
-| `widgets.py` | 深色自制控件：RoundedCard / PrimaryButton / GhostButton / Pill / SegmentedTabs / Segmented / SlimProgress / DarkEntry / ChipFlow |
+| `widgets.py` | 深色自制控件：RoundedCard / PrimaryButton / GhostButton / Pill / SegmentedTabs / Segmented / SlimProgress / DarkEntry / ChipFlow / MessageDialog |
 | `mock_core.py` | 与 `core.api` 同签名的假实现（固定报告 + 真实 zip + 真进度/取消） |
 | `tasks.py` | `BackgroundTask`：子线程 + queue + `after(80)` 轮询，主线程只刷 UI |
 | `theme.py` | 深色色板（唯一色源）、中文字体、DPI 缩放、ttk 深色滚动条 |
@@ -40,6 +41,26 @@ $py='D:\VITS更新计划\4_训练工具\vits-upgrade\.venv\Scripts\python.exe'
   ttk 只留滚动条并用 `ttk.Style` 的 clam 主题染深；
 - 校验结果的 issue 行 = 左侧 3px 级别色条 + 等宽 code 徽标 + message + path 小字 +
   「展开建议」，hover 整行变 `PANEL_2`，展开的 hint 用左侧细线 + `PANEL_2` 底。
+
+## 打包向导（5 步）
+
+主窗口「打包」页只是入口：点「开始打包」弹出**模态二级窗口**（`Toplevel` +
+`transient` + `grab_set`），顶部是常驻的横排步骤条，内容是逐步向导：
+
+| 步 | 标题 | 做什么 |
+|---|---|---|
+| 1 | 上传外观 | 选 Live2D 模型目录；容错在当前层 / 下一层 / 上一层找 `*.model3.json`，多个候选弹深色选择框，绝不静默挑 |
+| 2 | 上传语音 | 选语音包目录（认 `meta.json` 或下一层 `vits/meta.json`）；显示采样率/说话人数/大小/G2P；选到 `.pth` 目录时给出转换命令 |
+| 3 | 卡片信息 | ID 实时校验、名字（留空用目录名）、副标题/作者、取景；显示自动带上的 `persona.txt` / `lines.json` |
+| 4 | 检查素材 | 后台把两边素材组装到 `%TEMP%\cardstudio-wizard-*`（同卷硬链接、跨卷复制）→ 复用 `IssuesView` 显示报告；红错锁下一步，「上一步」始终可用 |
+| 5 | 打包完成 | 选输出位置（默认素材目录同级 + `<id>.lcard`，目录不存在可一键创建）→ 字节进度 / 取消 → 成功后短暂停留再进结果页 |
+
+状态只有一份：所有输入都绑 `PackTab` 的 `StringVar`，校验/打包/复校任务也都在
+`PackTab`，向导只做视图、门禁和选择框；关掉向导再打开输入不丢。打包结束后
+（成功）、向导关闭、主窗口退出三处都会清理临时目录。
+
+步骤条：已完成 = `ACCENT` 实心圆，当前 = `ACCENT` 描边环，未开始 = `LINE` 描边 +
+`TEXT_DIM`；点已完成的圆点可以跳回去改，「上一步」在红错时也可用。
 
 ## 冒烟（无人值守，都是退出码 0 为通过）
 
@@ -60,7 +81,12 @@ $py='D:\VITS更新计划\4_训练工具\vits-upgrade\.venv\Scripts\python.exe'
 ```
 
 截图默认写到 `gui/_smoke/cardstudio-smoke*.png`；用 `--screenshot <path>` 指定主图，
-冒烟会额外生成 `-startup` / `-hint` / `-legacy` / `-guide` 等变体。
+冒烟会额外生成 `-startup` / `-hint` / `-legacy` / `-guide` 等变体。向导模式下
+还会生成 `-wizard-step1.png` … `-wizard-step5.png` 与 `-wizard-result.png`
+（`--smoke-pack` / `--smoke-cancel` 会自动点「下一步」走到第 5 步）。
+
+冒烟内置 20 秒看门狗：卡死会打印 `[smoke] WATCHDOG TIMEOUT at step=N` 并以退出码 1
+结束，不会挂在那里等外部杀进程。
 
 `--scenario demo|clean` 只在 MOCK 下生效：`demo` 是故意带 1 个错误的演示数据，
 `clean` 是 0 错误的可打包数据。
@@ -98,23 +124,37 @@ SPEC §6.0（`ok/parsable/importable/issues/normalized_manifest`）。
 - **自绘而不是 ttk**：深色主题下 ttk 的边框/方角/渐变由系统主题画死（vista 主题
   在深色底上就是「灰盒子」），所以按钮、页签、进度条、卡片、输入框、徽标全部自绘；
   ttk 只保留滚动条（`ttk.Style` 的 clam 主题可逐项染色）。
+- **Pill / 按钮的内缩绘制**：`Canvas` 的 `smooth=True` 样条在圆角处会外溢 1~2px，
+  而 Canvas 会硬裁自己的边界（胶囊看起来像被削平）。所以多边形绘制统一向内缩
+  `theme.px(2)`、`_sync_width()` 把这段余量补回去，并用实际宽度（不是
+  `max(实际, 请求)`）绘制；被容器压窄时文字用 `fit_text()` 截断加 `…`。
+- **深色模态对话框**：向导的关闭确认、覆盖确认、关于框都用 `widgets.MessageDialog`
+  （`RoundedCard` + 主题色 + 严格 grab 交接），不再用系统 `messagebox`——后者是
+  白标题栏 + 灰底，压在深色向导上非常刺眼。
+- **全局 grab 只有一个**：向导持有 grab 时，多模型选择框先接管、关闭时把 grab
+  还给向导；任何 `grab_release` 都只在自己持有 grab 时调用（Tk 的 grab 不按窗口
+  计数，乱释放会让整个应用收不到鼠标事件）。
+- **窗口先隐藏再定位**：`withdraw()` → 构建/布局 → `winfo_reqwidth/reqheight`
+  定尺寸 → 居中并夹到屏幕内 → `deiconify()`，避免窗口先出现在左上角再跳。
 - **ID 输入框**：`DarkEntry` 用「1px 描边 Frame + 内嵌 tk.Entry」，聚焦描边变 ACCENT、
   ID 非法时变 ERROR —— ttk.Entry 无法按控件改边框颜色。
-- **打包按钮文案固定「开始打包」**：阻塞原因改由下面的进度说明行承载。原来把
-  「暂不能打包：有 1 个错误未解决」塞进按钮文字，按钮会被拉宽到 390px 并把旁边的
-  校验结果卡挤窄。
-- **打包页底部两卡并排**：在 150% DPI（1707×1067 屏幕，客户区只有 990px 高）下，
-  四张卡竖直堆叠会把「校验结果」压到只剩 1 行，所以「校验结果」与「输出与操作」
-  并排放在底部（阅读顺序仍是 1→2→3→4）。体检页内容较少，仍保持竖排。
+- **打包页变成入口页**：原来的「一页填完」拆成向导；主窗口保留「最近一次校验」
+  （三轨结论 + 计数 + issue 列表）与「当前任务」（进度 / 取消 / 产物 / 打开文件夹），
+  关掉向导后仍然看得到状态。向导开着时 issue 只在向导第 4 步渲染一份，关窗时再
+  镜像到主窗口——同一份几百条的报告渲染两遍会把主线程卡十几秒。
+- **素材组装**：打包器只接受一个源目录，所以第 4 步在 `%TEMP%` 里拼
+  `live2d/ + vits/ + persona.txt + lines.json`；外观/语音根目录 + 目录 mtime 不变
+  就复用缓存只重跑校验。同卷文件优先 `os.link()`（瞬时、源文件只读），跨卷才
+  `shutil.copy2`。选整个素材根目录（自带 `vits/`）时第 2 步自动满足。
 - **菜单不用原生 menubar**：Windows 原生菜单栏由系统绘制，`*Menu.background` 对它
   无效，深色界面上会留一条白带；改成顶栏里的「文件 / 帮助」标签 + Tk 弹出菜单
-  （Tk 自绘，可完全染深）。菜单项与命令不变。
-- **系统对话框仍是浅色**：`messagebox`（关于 / 覆盖确认）与 `filedialog`（选文件夹 /
-  另存为）是系统绘制的，Tk 无法染色，只能保持系统外观。
+  （Tk 自绘，可完全染深）。
+- **系统文件选择框仍是浅色**：`filedialog`（选目录 / 另存为）是系统绘制的，Tk 无法
+  染色，只能保持系统外观；它作为模态子窗口盖在向导上，不会切到向导内容。
 - **标题栏深色在截图里看不到**：用 `DwmSetWindowAttribute(hwnd, 20, ...)` 让 Windows
   标题栏变深色（真实桌面有效），但 `PrintWindow` 取证画的是经典边框，所以
   `gui/_smoke/*.png` 里标题栏仍是白的。
 - **中文折行**：`tk.Label` 的 `wraplength` 只在空格处断行，中英混排的长句会出现
   参差的换行（Tk 限制，不是布局 bug）。
-- 完成后自动对产物再跑一次 `validate(mode='lcard')`，用「完成」对话框展示三种措辞
-  （成功 / 带警告 / 失败），并提供「打开所在文件夹」。
+- 打包成功后自动对产物再跑一次 `validate(mode='lcard')`，结果页展示产物路径/体积/
+  条目数，并提供「打开所在文件夹」；「体检」页在复校完成时已同步为新产物。

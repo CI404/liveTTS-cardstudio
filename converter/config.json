@@ -1,0 +1,36 @@
+{
+  "_说明": "build_voice_pack.py 的默认配置。优先级：命令行 > 环境变量 > 本文件 > 内置默认值。",
+  "_环境变量": {
+    "livetts_root": "LIVETTS_ROOT",
+    "converter_root": "LIVETTS_MSLITE_ROOT",
+    "registry": "LIVETTS_REGISTRY",
+    "work_dir": "LIVETTS_CONVERTER_WORK",
+    "cardstudio_cli": "CARDSTUDIO_CLI",
+    "python": "VITS_CONVERTER_PYTHON"
+  },
+  "livetts_root": "E:\\liveTTS",
+  "converter_root": "E:\\liveTTS\\tools\\mslite\\mslite-2.5.0\\mindspore-lite-2.5.0-win-x64",
+  "registry": "E:\\liveTTS\\vits\\registry.json",
+  "work_dir": "E:\\liveTTS\\converter\\_work",
+  "cardstudio_cli": "E:\\liveTTS\\cardstudio\\cli.py",
+  "python": "D:\\VITS更新计划\\4_训练工具\\vits-upgrade\\.venv\\Scripts\\python.exe",
+  "opset": 17,
+  "test_text": "指揮官、準備ができました。",
+  "lang": "auto",
+  "speaker_sid": 0,
+  "converter_timeout": 1800,
+  "dangerous_ops": [
+    "NonZero",
+    "ScatterND",
+    "GatherND",
+    "GatherElements",
+    "CumSum",
+    "Loop",
+    "Scan",
+    "RandomNormalLike",
+    "RandomNormal"
+  ],
+  "tts_fallback_dirs": [
+    "E:\\liveTTS\\vits\\onnx\\hk416_mobile"
+  ]
+}
