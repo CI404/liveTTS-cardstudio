@@ -1,0 +1,50 @@
+CardStudio 第三方组件声明
+============================
+
+本程序（CardStudio）以 GNU GPL-3.0 发布，见同目录的 LICENSE。
+但打包成 EXE 时一并分发了若干第三方组件，它们各有各的许可，不受 GPL-3.0 约束。
+列出如下，供分发与合规核对。
+
+1. Python 运行时 3.12.10
+   许可：Python Software Foundation License Agreement (PSF-2.0)
+   全文：https://docs.python.org/3/license.html
+   说明：EXE 中内嵌 Python 运行时与标准库。PSF-2.0 允许随二进制分发。
+
+2. Tcl/Tk 8.6（界面库）
+   许可：Tcl/Tk License（BSD 类）
+   全文：本程序目录下的 _internal/_tk_data/license.terms
+   说明：该文件随 EXE 一并分发，无需另附。
+
+3. PyInstaller 6.22.3（打包工具，其 bootloader 被嵌入 EXE）
+   许可：GPL-2.0-or-later，附 bootloader 特殊例外条款
+   全文：https://github.com/pyinstaller/pyinstaller/blob/develop/COPYING.txt
+   例外：https://github.com/pyinstaller/pyinstaller/blob/develop/bootloader/examples/pyi_exception.txt
+   说明：**该例外条款明确规定，用 PyInstaller 打包的程序不会被传染为 GPL。**
+   本程序的 GPL-3.0 是作者的选择，不是 PyInstaller 强制的结果。
+
+4. Python 标准库中内嵌的其他组件
+   随 Python 分发而一并打包，主要包括：
+     - zlib            zlib License
+     - OpenSSL         Apache-2.0
+     - bzip2           bzip2 License
+     - liblzma         Public Domain
+     - libffi          MIT
+     - SQLite          Public Domain
+     - Expat           MIT
+   各自的许可文本见 Python 官方许可页：
+   https://docs.python.org/3/license.html
+
+5. 图标
+   tools/icon-src.png 与 tools/CardStudio.ico 由本项目自行生成，随本程序一同以 GPL-3.0 发布。
+
+────────────────────────────────────────────────────────────
+
+如果你要再分发本程序（GPL-3.0 允许，包括收费分发），需要做到：
+
+  a) 附带本文件与 LICENSE；
+  b) 提供对应源码。源码地址：
+     https://github.com/CI404/liveTTS-cardstudio
+     请注明你分发的是哪个 tag / 哪个提交；
+  c) 如果你修改了代码，修改后的版本同样必须以 GPL-3.0 提供源码。
+
+以上是对 GPL-3.0 的通俗说明，法律上以 LICENSE 全文为准。

@@ -124,4 +124,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build_exe.ps1
 
 ## 许可
 
-尚未确定。在明确之前，请当作「保留所有权利」看待。
+Copyright (C) 2026 CI404
+
+本程序以 **GNU 通用公共许可证第 3 版（GPL-3.0）** 发布，全文见 [LICENSE](LICENSE)。
+
+简单说这意味着你可以：自由使用、修改、再分发，也可以收费分发。但有两件事必须做到 ——
+分发时一并给出源码（或给出获取地址），以及你修改后的版本同样要按 GPL-3.0 开源。
+换句话说，你可以拿它做生意，但不能把它改成闭源软件再卖。
+
+EXE 里打包了 Python、Tcl/Tk 等第三方组件，它们各有各的许可，**不受 GPL-3.0 约束**，
+清单见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)。附带一提：PyInstaller 的
+bootloader 有特殊例外条款，用它的程序不会被传染成 GPL —— 这里的 GPL-3.0 是刻意选择。
+
+以上是通俗说明，法律上以 LICENSE 全文为准。
