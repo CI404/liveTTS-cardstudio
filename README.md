@@ -5,7 +5,7 @@
 
 ## 下载
 
-去 [Releases](../../releases) 拿最新的 `CardStudio-2.0.0-win64.zip`，解压后双击 `CardStudio.exe`。
+去 [Releases](../../releases) 拿最新的 `CardStudio-2.1.0-win64.zip`，解压后双击 `CardStudio.exe`。
 
 **整个文件夹一起拷，别只把 exe 拿出来。** 真正的运行时在同目录的 `_internal\` 里，
 exe 单独存在会启动失败。
@@ -118,7 +118,9 @@ v3 卡里会多出几个文件：`rig.json`（语义骨映射）、`expressions.
 `materials.json`（材质/透明度/默认隐藏）、`idle.json`（烘焙待机）和 `report.json`（打包自证）。
 **PMX 的贴图文件名允许中文**（v2 的 Live2D 卡仍要求 ASCII）。
 
-界面这一版还是走 v2 流程，v3 需要命令行。
+**界面的向导也已经接上 v3**：第 1 步选外观类型（Live2D 模型 / 3D 模型（PMX / glTF）/ 只有语音），
+第 4 步有一个可选的「绑定 Live2D 模型」折叠区（选模型库 → 自动匹配 → 写入 `bindings.json`）。
+不选 3D 或只有语音就走旧的 v2（Live2D 内嵌）路径，行为不变。
 
 ## 命令行
 
@@ -186,7 +188,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build_exe.ps1
 - 不转换模型。`.pth → .ms` 是另一条链路，本工具只接受已经转好的文件。
 - 系统对话框（选文件夹、另存为、关于）由 Windows 绘制，深色主题盖不到它们。
 - 不支持批量，一次一张卡。
-- v3 卡（PMX/glTF/image、Live2D 匹配、烘焙文件）目前只能用命令行，向导界面还没接。
 - **语音模型不会被真正验证**。程序只检查 `text2dur.ms` / `mel2wav.ms` 是否存在、是不是 0 字节，不会去解析 MindSpore Lite 格式。换句话说，把一个无关文件改名成 `.ms` 也能打包成功，要到手机上才会暴露。所以语音包请务必用 `converter/` 转出来，别手改名。
 - 界面截图里的标题栏可能是浅色的 —— 那是截图工具的限制，真实桌面是深色。
 

@@ -6,13 +6,21 @@
 
 契约（与 core-engine 对齐，不要改）::
 
-    api.validate(path, *, mode='auto') -> dict
+    api.validate(path, *, mode='auto', target_dir=None, meta=None,
+                 fmt=None, pmx=None, live2d_hint=None) -> dict
         {"ok","parsable","importable","issues","normalized_manifest"}
-    api.pack(src_dir, out_path, *, meta=None, progress=None, cancel=None) -> dict
+    api.pack(src_dir, out_path, *, meta=None, progress=None, cancel=None,
+             fmt=None, pmx=None, live2d_hint=None) -> dict
         progress(done_bytes, total_bytes, current_name); cancel() -> bool
-        {"ok","out_path","bytes","entries","report"}
+        {"ok","out_path","bytes","entries","report","report_json","manifest_version"}
+    api.hint_from_live2d(model_dir) -> dict
+        {"ok","hint","error","error_kind"}（live2dkit 可用时转调它）
     api.unpack(lcard_path, dest_dir) -> dict
     api.inspect(lcard_path) -> dict   # report + entries/uncompressed_bytes/manifest/top_level
+
+卡 v3（``fmt="3"`` / 有 pmx 且 auto）：manifest.version=3、不写 avatar、可带
+``contents.anim`` / ``contents.live2dHint``、必须带 ``report.json`` —— MOCK 只写
+最小形状，够 GUI 结果页展示「模型概况」和冒烟断言 ``manifest_version == 3``。
 
 演示情景（环境变量 CARDSTUDIO_MOCK_SCENARIO 或 set_scenario()）：
 * ``demo`` （默认）：素材目录校验得到 1 个 error（E3006 无语音）+ 2 个 warning
@@ -119,6 +127,14 @@ _W3003 = {
     "hint": "重新打包会自动把台词库镜像到 vits/lines.json，并让清单指向那一份。",
 }
 
+_I8001 = {
+    "code": "I8001",
+    "level": "info",
+    "path": "manifest.json",
+    "message": "v3 卡没有 live2dHint（纯语音 / 3D 卡，App 不会提示绑定 Live2D）",
+    "hint": "",
+}
+
 
 def _issue(template: dict, **overrides) -> dict:
     item = dict(template)
@@ -126,23 +142,50 @@ def _issue(template: dict, **overrides) -> dict:
     return item
 
 
-def _manifest(*, voice: bool) -> dict:
-    contents = {
-        "avatar": {
-            "type": "live2d",
-            "entry": "live2d/minimal.model3.json",
-            "viewHint": "auto",
-        },
+def _manifest(
+    *,
+    voice: bool,
+    version: int = 2,
+    card_id: str = "minimal",
+    card_name: str = "最小测试卡",
+    hint: dict | None = None,
+    anim: dict | None = None,
+) -> dict:
+    contents: dict = {
         "persona": "persona.txt",
         "lines": "vits/lines.json",
     }
+    if version >= 3:
+        if anim:
+            contents["anim"] = dict(anim)
+        if isinstance(hint, dict) and hint:
+            contents["live2dHint"] = {
+                key: value
+                for key, value in hint.items()
+                if key
+                in (
+                    "names",
+                    "motionGroups",
+                    "paramSig",
+                    "textureCount",
+                    "preferredModelId",
+                    "params",
+                    "paramSource",
+                )
+            }
+    else:
+        contents["avatar"] = {
+            "type": "live2d",
+            "entry": "live2d/minimal.model3.json",
+            "viewHint": "auto",
+        }
     if voice:
         contents["voice"] = {"dir": "vits", "sampleRate": 22050}
     return {
         "format": "lcard",
-        "version": 2,
-        "id": "minimal",
-        "name": "最小测试卡",
+        "version": version,
+        "id": card_id,
+        "name": card_name,
         "subtitle": "CardStudio 夹具",
         "author": "CardStudio",
         "contents": contents,
@@ -159,21 +202,59 @@ def _report(*, ok: bool, parsable: bool, importable: bool, issues: list, manifes
     }
 
 
-def _dir_report() -> dict:
+def _dir_report(
+    *,
+    meta: dict | None = None,
+    fmt: str | None = None,
+    pmx: str | None = None,
+    live2d_hint: dict | None = None,
+) -> dict:
+    meta = meta if isinstance(meta, dict) else {}
+    fmt_text = str(fmt or "").strip().lower()
+    if fmt_text.startswith("v"):
+        fmt_text = fmt_text[1:]
+    version = 3 if fmt_text == "3" else 2
+    card_id = str(meta.get("id") or "minimal")
+    card_name = str(meta.get("name") or "最小测试卡")
+    anim = None
+    if pmx:
+        name = os.path.basename(str(pmx).replace("\\", "/"))
+        if name:
+            anim = {"type": "pmx", "model": "pmx/" + name}
     if _SCENARIO == "clean":
+        issues = [dict(_W3007), dict(_I5001)]
+        if version == 3 and not (isinstance(live2d_hint, dict) and live2d_hint):
+            issues.append(dict(_I8001))
         return _report(
             ok=True,
             parsable=True,
             importable=True,
-            issues=[dict(_W3007), dict(_I5001)],
-            manifest=_manifest(voice=True),
+            issues=issues,
+            manifest=_manifest(
+                voice=True,
+                version=version,
+                card_id=card_id,
+                card_name=card_name,
+                hint=live2d_hint,
+                anim=anim,
+            ),
         )
+    issues = [dict(_E3006), dict(_W3007), dict(_W3005), dict(_I5001)]
+    if version == 3 and not (isinstance(live2d_hint, dict) and live2d_hint):
+        issues.append(dict(_I8001))
     return _report(
         ok=False,
         parsable=True,
         importable=False,
-        issues=[dict(_E3006), dict(_W3007), dict(_W3005), dict(_I5001)],
-        manifest=_manifest(voice=False),
+        issues=issues,
+        manifest=_manifest(
+            voice=False,
+            version=version,
+            card_id=card_id,
+            card_name=card_name,
+            hint=live2d_hint,
+            anim=anim,
+        ),
     )
 
 
@@ -249,14 +330,23 @@ def _lcard_report(path: str) -> dict:
 # --------------------------------------------------------------------------
 
 
-def validate(path: str, *, mode: str = "auto") -> dict:
+def validate(
+    path: str,
+    *,
+    mode: str = "auto",
+    target_dir: str | None = None,
+    meta: dict | None = None,
+    fmt: str | None = None,
+    pmx: str | None = None,
+    live2d_hint: dict | None = None,
+) -> dict:
     mode = (mode or "auto").lower()
     if mode in ("lcard", "auto") and str(path).lower().endswith(".lcard"):
         report = _lcard_report(str(path))
     elif mode == "lcard":
         report = _lcard_report(str(path))
     else:
-        report = _dir_report()
+        report = _dir_report(meta=meta, fmt=fmt, pmx=pmx, live2d_hint=live2d_hint)
     if not Path(str(path)).exists():
         # 与真 core 对齐：路径不存在时仍然返回结构化报告，不抛裸异常。
         report = _report(
@@ -279,19 +369,75 @@ def validate(path: str, *, mode: str = "auto") -> dict:
     return report
 
 
-def _build_manifest(src: Path, meta: dict | None) -> dict:
+def _build_manifest(
+    src: Path,
+    meta: dict | None,
+    *,
+    fmt: str | None = None,
+    pmx: str | None = None,
+    live2d_hint: dict | None = None,
+) -> dict:
     meta = meta or {}
     folder = src.name if src.name else "card"
 
     contents: dict = {}
+    fmt_text = str(fmt if fmt is not None else meta.get("format") or "").strip().lower()
+    if fmt_text.startswith("v"):
+        fmt_text = fmt_text[1:]
+    pmx_spec = pmx if pmx is not None else meta.get("pmx")
+    hint = live2d_hint if isinstance(live2d_hint, dict) else meta.get("live2d_hint")
+    gltf_files = []
+    if src.is_dir():
+        gltf_files = sorted(
+            p for p in src.rglob("*") if p.is_file() and p.suffix.lower() in (".gltf", ".glb")
+        )
+    if fmt_text == "3":
+        version = 3
+        # fmt="3" 但既没有 pmx / gltf 也没有 hint：仍是 v3（纯语音卡）
+    elif fmt_text == "2":
+        version = 2
+    else:
+        version = 3 if (pmx_spec or gltf_files) else 2
+
+    avatar_entry = None
     entries = sorted(src.rglob("*.model3.json")) if src.is_dir() else []
     if entries:
-        entry = entries[0].relative_to(src).as_posix()
+        avatar_entry = entries[0].relative_to(src).as_posix()
+    if version == 2 and avatar_entry:
         contents["avatar"] = {
             "type": "live2d",
-            "entry": entry,
+            "entry": avatar_entry,
             "viewHint": str(meta.get("viewHint") or meta.get("view_hint") or "auto"),
         }
+    if version == 3:
+        anim = None
+        if pmx_spec:
+            name = os.path.basename(str(pmx_spec).replace("\\", "/"))
+            if name:
+                anim = {"type": "pmx", "model": "pmx/" + name}
+        elif gltf_files:
+            try:
+                rel = gltf_files[0].relative_to(src).as_posix()
+            except ValueError:
+                rel = gltf_files[0].name
+            anim = {"type": "gltf", "model": rel}
+        if anim:
+            contents["anim"] = anim
+        if isinstance(hint, dict) and hint:
+            contents["live2dHint"] = {
+                key: value
+                for key, value in hint.items()
+                if key
+                in (
+                    "names",
+                    "motionGroups",
+                    "paramSig",
+                    "textureCount",
+                    "preferredModelId",
+                    "params",
+                    "paramSource",
+                )
+            }
     if (src / "vits" / "meta.json").exists():
         try:
             meta_json = json.loads((src / "vits" / "meta.json").read_text(encoding="utf-8"))
@@ -310,7 +456,7 @@ def _build_manifest(src: Path, meta: dict | None) -> dict:
 
     return {
         "format": "lcard",
-        "version": 2,
+        "version": version,
         "id": str(meta.get("id") or folder.lower()),
         "name": str(meta.get("name") or folder),
         "subtitle": str(meta.get("subtitle") or ""),
@@ -327,6 +473,9 @@ def pack(
     meta: dict | None = None,
     progress=None,
     cancel=None,
+    fmt: str | None = None,
+    pmx: str | None = None,
+    live2d_hint: dict | None = None,
 ) -> dict:
     """模拟打包：真实写 zip（清单 + 小文件），真实回调进度，可取消。"""
     src = Path(src_dir)
@@ -335,7 +484,38 @@ def pack(
     if src.is_dir():
         files = sorted(p for p in src.rglob("*") if p.is_file())
 
-    manifest = _build_manifest(src, meta)
+    manifest = _build_manifest(src, meta, fmt=fmt, pmx=pmx, live2d_hint=live2d_hint)
+    version = int(manifest.get("version") or 2)
+    report_json = None
+    if version >= 3:
+        pmx_spec = pmx if pmx is not None else (meta or {}).get("pmx")
+        source_name = os.path.basename(str(pmx_spec).replace("\\", "/")) if pmx_spec else ""
+        report_json = {
+            "version": 1,
+            "source": {"pmx": source_name, "sizeBytes": 0},
+            "counts": {
+                "vertices": 0,
+                "triangles": 0,
+                "materials": 0,
+                "bones": 0,
+                "morphs": 0,
+                "rigidBodies": 0,
+                "joints": 0,
+            },
+            "textures": {
+                "used": 0,
+                "loaded": 0,
+                "missing": [],
+                "converted": 0,
+                "bytesBefore": 0,
+                "bytesAfter": 0,
+                "bytesDecoded": 0,
+                "oversize": [],
+            },
+            "coverage": {"keyBones": "0/6", "blink": False, "mouth": False, "blush": False},
+            "warnings": [],
+            "errors": [],
+        }
 
     # 进度总量按源文件真实字节算（用户看到的数字才有意义）；分块保证大文件
     # 也能持续刷新，同时把模拟耗时控制在 1 秒内，方便反复冒烟。
@@ -381,6 +561,12 @@ def pack(
                 json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
             )
             entries = 1
+            if report_json is not None:
+                zf.writestr(
+                    "report.json",
+                    json.dumps(report_json, ensure_ascii=False, indent=2).encode("utf-8"),
+                )
+                entries += 1
             for p in files:
                 rel = p.relative_to(src).as_posix()
                 data = b""
@@ -399,6 +585,16 @@ def pack(
                     entries += 1
                 except OSError:
                     pass
+            if version >= 3:
+                pmx_spec = pmx if pmx is not None else (meta or {}).get("pmx")
+                if pmx_spec:
+                    try:
+                        pmx_path = Path(str(pmx_spec))
+                        if pmx_path.is_file() and pmx_path.stat().st_size <= 16 * 1024 * 1024:
+                            zf.writestr("pmx/" + pmx_path.name, pmx_path.read_bytes())
+                            entries += 1
+                    except OSError:
+                        pass
         else:
             entries = 0
 
@@ -423,7 +619,36 @@ def pack(
         "bytes": size,
         "entries": entries,
         "report": _lcard_report(str(out)),
+        "source_report": None,
+        "error": None,
+        "report_json": report_json,
+        "manifest_version": version,
     }
+
+
+def hint_from_live2d(model_dir: str) -> dict:
+    """MOCK 的 hint：live2dkit 可用就转调它，否则明确返回不可用。"""
+    try:
+        import live2dkit  # type: ignore[import-not-found]
+    except Exception:  # noqa: BLE001
+        return {
+            "ok": False,
+            "hint": None,
+            "error": "live2dkit 不可用（MOCK 示例数据）",
+            "error_kind": "live2dkit_missing",
+        }
+    try:
+        hint = live2dkit.build_hint(str(model_dir))
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "hint": None, "error": str(exc), "error_kind": "io"}
+    if not isinstance(hint, dict) or not hint:
+        return {
+            "ok": False,
+            "hint": None,
+            "error": "live2dkit.build_hint 返回空结果",
+            "error_kind": "io",
+        }
+    return {"ok": True, "hint": hint, "error": "", "error_kind": ""}
 
 
 def inspect(lcard_path: str) -> dict:
@@ -495,6 +720,7 @@ __all__ = [
     "pack",
     "unpack",
     "inspect",
+    "hint_from_live2d",
     "set_scenario",
     "get_scenario",
 ]

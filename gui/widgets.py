@@ -760,6 +760,108 @@ class ChipFlow(tk.Frame):
 
 
 # ---------------------------------------------------------------------------
+# 可折叠区块
+# ---------------------------------------------------------------------------
+
+
+class Fold(tk.Frame):
+    """可折叠区块：标题行（箭头 + 标题 + 右侧一行状态），点整行展开 / 收起。
+
+    用于「可选操作」和「详情」：默认收起，收起时只占一行；状态文字始终显示在
+    标题右侧（例如「已匹配 hk416_src（可信度高）」/「没有绑定」）。配色与字体
+    全部走 ``theme``，不引入新的视觉语言。
+    """
+
+    def __init__(
+        self,
+        master,
+        *,
+        title: str,
+        surface: str | None = None,
+        body_surface: str | None = None,
+        font=None,
+        status_font=None,
+    ):
+        self._surface = surface or surface_of(master)
+        self._body_surface = body_surface or self._surface
+        super().__init__(master, bg=self._surface)
+        self.grid_columnconfigure(0, weight=1)
+        self._open = False
+        self._font = font or theme.BODY
+        self._header = tk.Frame(self, bg=self._surface, cursor="hand2")
+        self._header.grid(row=0, column=0, sticky="ew")
+        self._header.grid_columnconfigure(1, weight=1)
+        self._arrow = tk.Label(
+            self._header,
+            text="▸",
+            bg=self._surface,
+            fg=theme.TEXT_SUB,
+            font=self._font,
+            cursor="hand2",
+        )
+        self._arrow.grid(row=0, column=0, sticky="w")
+        self._title = tk.Label(
+            self._header,
+            text=str(title),
+            bg=self._surface,
+            fg=theme.TEXT_SUB,
+            font=self._font,
+            anchor="w",
+            cursor="hand2",
+        )
+        self._title.grid(row=0, column=1, sticky="w", padx=(theme.px(6), 0))
+        self._status = tk.Label(
+            self._header,
+            text="",
+            bg=self._surface,
+            fg=theme.TEXT_SUB,
+            font=status_font or theme.SMALL,
+            anchor="e",
+            justify="right",
+            cursor="hand2",
+            wraplength=theme.px(380),
+        )
+        self._status.grid(row=0, column=2, sticky="e")
+        self.body = tk.Frame(self, bg=self._body_surface)
+        self.body.grid(row=1, column=0, sticky="ew")
+        self.body.grid_columnconfigure(0, weight=1)
+        self.body.grid_remove()
+        for widget in (self._header, self._arrow, self._title, self._status):
+            widget.bind("<Button-1>", lambda _event: self.toggle())
+
+    def is_open(self) -> bool:
+        return bool(self._open)
+
+    def set_open(self, opened: bool) -> None:
+        self._open = bool(opened)
+        try:
+            self._arrow.configure(text="▾" if self._open else "▸")
+            self._title.configure(fg=theme.TEXT if self._open else theme.TEXT_SUB)
+            if self._open:
+                self.body.grid()
+            else:
+                self.body.grid_remove()
+        except tk.TclError:
+            pass
+
+    def toggle(self) -> bool:
+        self.set_open(not self._open)
+        return self._open
+
+    def set_title(self, text: str) -> None:
+        try:
+            self._title.configure(text=str(text))
+        except tk.TclError:
+            pass
+
+    def set_status(self, text: str, fg: str | None = None) -> None:
+        try:
+            self._status.configure(text=str(text), fg=fg or theme.TEXT_SUB)
+        except tk.TclError:
+            pass
+
+
+# ---------------------------------------------------------------------------
 # 页签 / 分段选择
 # ---------------------------------------------------------------------------
 

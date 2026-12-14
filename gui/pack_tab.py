@@ -65,6 +65,23 @@ G2P_FILES = ("accent_dict.json", "kana_phoneme.json")
 PERSONA_FILE = "persona.txt"
 LINES_FILE = "lines.json"
 
+#: 第 1 步「外观类型」三选一：Live2D 模型 / 3D 模型 / 只有语音。
+#: 它们是内部状态值；界面文案在 ``wizard.py``，不向用户暴露 v2/v3、fmt、hint。
+KIND_LIVE2D = "live2d"
+KIND_MODEL3D = "model3d"
+KIND_VOICE = "voice"
+APPEARANCE_KINDS = (KIND_LIVE2D, KIND_MODEL3D, KIND_VOICE)
+MODEL3D_SUFFIXES = (".pmx", ".gltf", ".glb")
+
+CONFIDENCE_LABELS = {"high": "可信度高", "medium": "可信度中", "low": "可信度低"}
+BASIS_LABELS = {
+    "explicit": "显式指定",
+    "name": "名称",
+    "motionGroups": "动作组",
+    "paramSig": "参数指纹",
+    "paramJaccard": "参数集合",
+}
+
 LANDING_GUIDE = (
     "点「开始打包」打开 5 步向导：\n"
     "① 上传外观 → ② 上传语音 → ③ 卡片信息 → ④ 检查素材 → ⑤ 打包完成。\n"
@@ -77,6 +94,196 @@ LANDING_GUIDE = (
 
 class PrepareCancelled(Exception):
     """用户在组装/校验阶段取消（只用于把取消和真正异常区分开）。"""
+
+
+def _load_live2dkit():
+    """尝试导入 ``live2dkit``（可选依赖）；不可用返回 ``None``。"""
+    try:
+        import live2dkit  # type: ignore[import-not-found]
+    except Exception:  # noqa: BLE001 - 可选依赖的任何导入失败都按不可用处理
+        return None
+    return live2dkit
+
+
+def describe_basis(basis) -> str:
+    """把 live2dkit 的 ``basis`` 列表翻成用户能看懂的一行。"""
+    if not isinstance(basis, (list, tuple)):
+        return "—"
+    names = []
+    for item in basis:
+        if not isinstance(item, str) or not item:
+            continue
+        label = BASIS_LABELS.get(item, item)
+        if label not in names:
+            names.append(label)
+    return "、".join(names) if names else "—"
+
+
+def _display_name_for_path(path) -> str:
+    """从选中的路径猜一个给人看的默认名字。
+
+    叶子目录是通用名 ``live2d`` / ``vits`` 时用上一层目录名（``hk416_src/live2d``
+    → ``hk416_src``）；文件用去扩展名的文件名；中文名字原样保留。
+    """
+    text = str(path or "").strip()
+    if not text:
+        return "card"
+    try:
+        p = Path(text)
+    except (OSError, ValueError):
+        return "card"
+    name = p.stem if p.is_file() else p.name
+    if name.lower() in (LIVE2D_DIR, VOICE_DIR, "textures", "motions"):
+        parent = p.parent.name
+        if parent:
+            return parent
+    return name or "card"
+
+
+def _find_model3d_file(root: Path, suffixes) -> Path | None:
+    """在目录里找第一个后缀匹配的模型文件（当前层优先、与目录同名优先、路径排序）。"""
+    candidates: list[Path] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(name for name in dirnames if not name.startswith("."))
+            for name in sorted(filenames):
+                if name.startswith("."):
+                    continue
+                if Path(name).suffix.lower() in suffixes:
+                    candidates.append(Path(dirpath) / name)
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    root_name = root.name.lower()
+
+    def sort_key(item: Path):
+        try:
+            rel = item.relative_to(root)
+            depth = len(rel.parts) - 1
+            posix = rel.as_posix().lower()
+        except ValueError:
+            depth = 99
+            posix = item.name.lower()
+        return (depth, 0 if item.stem.lower() == root_name else 1, posix)
+
+    candidates.sort(key=sort_key)
+    return candidates[0]
+
+
+def scan_model3d(path: str) -> dict:
+    """解析「3D 模型」选择：``.pmx`` / ``.gltf`` / ``.glb`` 文件，或含模型的目录。
+
+    :return: ``{"ok": bool, "reason": str, "model": dict | None}``；``model`` 字段：
+        ``kind`` / ``selected``（用户给的路径）/ ``model_type``（pmx|gltf）/
+        ``model_path``（模型文件绝对路径）/ ``name`` / ``size`` / ``root``（模型
+        所在目录）/ ``copy_root``（glTF 需要连同目录复制进临时素材目录）。
+
+    目录里多个模型时按「当前层 → 同名 → 路径排序」取第一个，绝不弹窗或静默乱猜；
+    用户想知道具体是哪个，界面会显示模型文件名。
+    """
+    raw = str(path or "").strip()
+    if not raw:
+        return {"ok": False, "reason": "还没有选择 3D 模型", "model": None}
+    try:
+        selected = Path(raw)
+        exists = selected.exists()
+    except (OSError, ValueError):
+        return {"ok": False, "reason": f"路径无法访问：{raw}", "model": None}
+    if not exists:
+        return {"ok": False, "reason": f"路径不存在：{raw}", "model": None}
+    if selected.is_file():
+        if selected.suffix.lower() not in MODEL3D_SUFFIXES:
+            return {
+                "ok": False,
+                "reason": f"不是 PMX / glTF 模型文件：{selected.name}",
+                "model": None,
+            }
+        model_file = selected
+        root = selected.parent
+        copy_root = selected.parent
+    elif selected.is_dir():
+        root = selected
+        model_file = _find_model3d_file(selected, (".pmx",))
+        if model_file is None:
+            model_file = _find_model3d_file(selected, (".gltf", ".glb"))
+        if model_file is None:
+            return {
+                "ok": False,
+                "reason": f"「{selected.name}」里没有找到 .pmx / .gltf 模型",
+                "model": None,
+            }
+        copy_root = selected
+    else:
+        return {"ok": False, "reason": f"路径不是文件或文件夹：{raw}", "model": None}
+    try:
+        size = int(model_file.stat().st_size)
+    except OSError:
+        size = 0
+    model_type = "pmx" if model_file.suffix.lower() == ".pmx" else "gltf"
+    try:
+        model_path = str(model_file.resolve())
+    except OSError:
+        model_path = str(model_file)
+    try:
+        root_path = str(root.resolve())
+        copy_root_path = str(copy_root.resolve())
+    except OSError:
+        root_path, copy_root_path = str(root), str(copy_root)
+    return {
+        "ok": True,
+        "reason": "",
+        "model": {
+            "kind": KIND_MODEL3D,
+            "selected": str(selected),
+            "model_type": model_type,
+            "model_path": model_path,
+            "name": model_file.name,
+            "size": size,
+            "root": root_path,
+            "copy_root": copy_root_path if model_type == "gltf" else "",
+        },
+    }
+
+
+def _confidence_rank(value) -> int:
+    return {"high": 0, "medium": 1, "low": 2}.get(value, 3)
+
+
+def normalize_match_candidates(matched) -> list[dict]:
+    """把 ``live2dkit.match()`` 的结果规整成候选列表（按分数降序，去重）。"""
+    raw = matched.get("matches") if isinstance(matched, dict) else matched
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        model_id = item.get("modelId")
+        if not isinstance(model_id, str) or not model_id or model_id in seen:
+            continue
+        score = item.get("score")
+        if isinstance(score, bool) or not isinstance(score, (int, float)):
+            score = 0
+        if isinstance(score, float) and score.is_integer():
+            score = int(score)
+        basis = item.get("basis")
+        basis = [entry for entry in basis if isinstance(entry, str)] if isinstance(basis, list) else []
+        confidence = item.get("confidence")
+        if confidence not in ("high", "medium", "low"):
+            confidence = "low"
+        seen.add(model_id)
+        out.append(
+            {
+                "modelId": model_id,
+                "score": score,
+                "basis": basis,
+                "confidence": confidence,
+            }
+        )
+    out.sort(key=lambda c: (-c["score"], _confidence_rank(c["confidence"]), c["modelId"]))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -364,10 +571,15 @@ class PackTab(tk.Frame):
 
         # ---- 控制器状态 -------------------------------------------------
         self._appearance: dict | None = None
+        self._appearance_error = ""
         self._voice: dict | None = None
         self._voice_manual = False
         self._work_dir: str | None = None
         self._work_sig = None
+        self._work_validate_sig = None
+        self._model_preview: dict | None = None
+        self._preview_cache: dict = {}
+        self._hint_cache: dict = {}
 
         self._dir_report: dict | None = None
         self._artifact_report: dict | None = None
@@ -388,11 +600,26 @@ class PackTab(tk.Frame):
         self._out_auto = True
         self._suppress_id_trace = False
         self._suppress_out_trace = False
+        self._suppress_kind_trace = False
+        self._suppress_library_trace = False
         self._last_artifact = ""
 
+        # ---- Live2D 匹配 / 绑定（第 4 步的可选折叠区） --------------------
+        self._library_applied = ""
+        self._library_after = None
+        self._match: dict | None = None
+        self._match_selected = ""
+        self._match_choice = None        # None=自动；""=用户选不绑定；其它=用户选的 modelId
+        self._match_source = ""          # "packager" / "user"
+        self._bindings_path = ""
+        self._bindings_error = ""
+        self._pack_binding: dict | None = None
+
         # ---- 变量（向导与本页共用同一批，保证来回切换不丢输入） ----------
-        self.src_var = tk.StringVar()    # 外观目录（第 1 步）
+        self.kind_var = tk.StringVar(value=KIND_LIVE2D)   # 外观类型（第 1 步）
+        self.src_var = tk.StringVar()    # 外观路径（第 1 步；Live2D 目录 / 3D 模型文件）
         self.voice_var = tk.StringVar()  # 语音包目录（第 2 步）
+        self.library_var = tk.StringVar()  # Live2D 模型库目录（第 4 步，可选）
         self.id_var = tk.StringVar()
         self.name_var = tk.StringVar()
         self.subtitle_var = tk.StringVar()
@@ -418,6 +645,20 @@ class PackTab(tk.Frame):
         self.id_var.trace_add("write", self._on_id_edited)
         self.out_var.trace_add("write", self._on_out_edited)
         self.view_var.trace_add("write", lambda *_a: self._refresh_summary())
+        self.kind_var.trace_add("write", self._on_kind_edited)
+        self.library_var.trace_add("write", self._on_library_var_edited)
+
+        saved = self._load_settings()
+        saved_library = saved.get("live2d_library")
+        if not getattr(self.app, "smoke", False) and isinstance(saved_library, str):
+            saved_library = os.path.normpath(saved_library.strip()) if saved_library.strip() else ""
+            if saved_library and os.path.isdir(saved_library):
+                self._library_applied = saved_library
+                self._suppress_library_trace = True
+                try:
+                    self.library_var.set(saved_library)
+                finally:
+                    self._suppress_library_trace = False
 
         self.issues.set_guide_text(LANDING_GUIDE)
         self._set_cancel_enabled(False)
@@ -551,7 +792,7 @@ class PackTab(tk.Frame):
             row=0, column=0, columnspan=2, sticky="w", pady=(0, theme.px(6))
         )
         rows = (
-            ("外观目录", "src"),
+            ("外观", "src"),
             ("语音包", "voice"),
             ("卡片 ID", "id"),
             ("名字", "name"),
@@ -612,6 +853,19 @@ class PackTab(tk.Frame):
         return self._appearance
 
     @property
+    def appearance_kind(self) -> str:
+        value = str(self.kind_var.get() or "").strip()
+        return value if value in APPEARANCE_KINDS else KIND_LIVE2D
+
+    @property
+    def appearance_error(self) -> str:
+        return self._appearance_error
+
+    @property
+    def model_preview(self) -> dict | None:
+        return self._model_preview
+
+    @property
     def voice(self) -> dict | None:
         return self._voice
 
@@ -638,6 +892,53 @@ class PackTab(tk.Frame):
     @property
     def artifact_path(self) -> str:
         return self._last_artifact
+
+    @property
+    def library_applied(self) -> str:
+        return self._library_applied
+
+    @property
+    def match_selected(self) -> str:
+        return self._match_selected
+
+    @property
+    def match_choice(self):
+        return self._match_choice
+
+    @property
+    def match_source(self) -> str:
+        return self._match_source
+
+    @property
+    def match_ran(self) -> bool:
+        return bool(isinstance(self._match, dict) and self._match.get("ran"))
+
+    @property
+    def bindings_path(self) -> str:
+        return self._bindings_path
+
+    @property
+    def bindings_error(self) -> str:
+        return self._bindings_error
+
+    def match_candidates(self) -> list[dict]:
+        if not isinstance(self._match, dict):
+            return []
+        items = self._match.get("candidates")
+        if not isinstance(items, list):
+            return []
+        return [dict(item) for item in items if isinstance(item, dict)]
+
+    def match_error(self) -> str:
+        if not isinstance(self._match, dict):
+            return ""
+        return str(self._match.get("error") or "")
+
+    def library_pending(self) -> bool:
+        """用户在模型库输入框里改了字但还没应用（等去抖 / 回车）。"""
+        raw = self.library_var.get().strip()
+        value = os.path.normpath(raw) if raw else ""
+        return value != self._library_applied
 
     def open_wizard(self, *, step: int = 1) -> None:
         """打开二级向导窗口（已开着就抬到最前）。主按钮与菜单都用它。"""
@@ -690,6 +991,93 @@ class PackTab(tk.Frame):
     def look_appearance(self, folder: str) -> list[dict]:
         return scan_model_candidates(folder)
 
+    def appearance_problem(self) -> str:
+        """当前外观选择有没有问题；没问题返回空串。第 1 步门禁同源。"""
+        kind = self.appearance_kind
+        if kind == KIND_VOICE:
+            return ""
+        if self._appearance_error:
+            return self._appearance_error
+        appearance = self._appearance
+        if not isinstance(appearance, dict):
+            if kind == KIND_LIVE2D:
+                return "请选择 Live2D 模型目录（里面有 .model3.json）"
+            return "请选择 3D 模型文件（.pmx / .gltf）"
+        if kind == KIND_LIVE2D:
+            if not appearance.get("root") or not appearance.get("entry"):
+                return "请选择包含 .model3.json 的 Live2D 模型目录"
+            stats = appearance.get("stats") or {}
+            if stats.get("error"):
+                return "模型清单无法解析，换一个目录试试"
+            return ""
+        if not appearance.get("model_path"):
+            return "请选择 3D 模型文件（.pmx / .gltf）"
+        if not os.path.isfile(str(appearance.get("model_path"))):
+            return "3D 模型文件不存在，请重新选择"
+        return ""
+
+    def default_card_name(self) -> str:
+        """名字留空时的默认值：从当前素材路径推一个给人看的名字。"""
+        kind = self.appearance_kind
+        if kind == KIND_LIVE2D and self._appearance:
+            return _display_name_for_path(
+                self._appearance.get("selected") or self._appearance.get("root") or ""
+            )
+        if kind == KIND_MODEL3D and self._appearance:
+            return _display_name_for_path(
+                self._appearance.get("model_path") or self._appearance.get("selected") or ""
+            )
+        voice = self._voice or self._auto_voice()
+        if voice and (voice.get("selected") or voice.get("root")):
+            return _display_name_for_path(voice.get("selected") or voice.get("root"))
+        return "card"
+
+    def card_meta(self) -> dict:
+        """打包 / 校验共用的卡片信息；名字留空时落到默认名字而不是临时目录名。"""
+        return {
+            "id": self.id_var.get().strip(),
+            "name": self.name_var.get().strip() or self.default_card_name(),
+            "subtitle": self.subtitle_var.get().strip(),
+            "author": self.author_var.get().strip(),
+            "view_hint": self.view_var.get() or "auto",
+        }
+
+    def set_appearance_kind(self, kind: str) -> None:
+        """切到某个外观类型（Live2D / 3D / 只有语音），清掉不适合的类型状态。"""
+        if kind not in APPEARANCE_KINDS:
+            kind = KIND_LIVE2D
+        self._suppress_kind_trace = True
+        try:
+            self.kind_var.set(kind)
+        finally:
+            self._suppress_kind_trace = False
+        self._apply_kind_change(kind)
+
+    def _on_kind_edited(self, *_args) -> None:
+        if self._suppress_kind_trace:
+            return
+        self._apply_kind_change(self.appearance_kind)
+
+    def _apply_kind_change(self, kind: str) -> None:
+        self._appearance = None
+        self._appearance_error = ""
+        self._model_preview = None
+        self.src_var.set("")
+        self._reset_match_state()
+        if not self._voice_manual:
+            # 自动语音是跟着上一轮外观目录找到的；换外观类型后不再沿用。
+            self._voice = None
+            self.voice_var.set("")
+        if kind == KIND_VOICE:
+            voice = self._voice or self._auto_voice()
+            if (self._id_auto or not self.id_var.get().strip()) and voice and voice.get("selected"):
+                self._set_id(self._slugify(_display_name_for_path(voice.get("selected"))), auto=True)
+        if self._out_auto:
+            self._set_output(self.default_output_path(), auto=True)
+        self._invalidate_material()
+        self._refresh_summary()
+        self._notify("on_material_changed")
+
     def apply_appearance(self, candidate: dict) -> None:
         if not isinstance(candidate, dict):
             return
@@ -701,14 +1089,19 @@ class PackTab(tk.Frame):
         stats = inspect_model(root, entry)
         self.src_var.set(selected)
         self._appearance = {
+            "kind": KIND_LIVE2D,
             "selected": selected,
             "root": root,
             "entry": entry,
             "label": str(candidate.get("label") or entry),
             "stats": stats,
+            "hint": self._hint_for_dir(root),
         }
+        self._appearance_error = ""
+        self._model_preview = None
+        self._reset_match_state()
         if self._id_auto or not self.id_var.get().strip():
-            self._set_id(self._slugify(Path(selected).name), auto=True)
+            self._set_id(self._slugify(_display_name_for_path(selected)), auto=True)
         if not self._voice_manual:
             self._voice = self._auto_voice()
             self.voice_var.set(self._voice["selected"] if self._voice else "")
@@ -718,24 +1111,385 @@ class PackTab(tk.Frame):
         self._refresh_summary()
         self._notify("on_material_changed")
 
+    def fail_appearance(self, folder: str, message: str) -> None:
+        """选错目录：记住输入路径 + 红字原因，并清掉旧外观（避免沿用上一轮）。"""
+        if folder:
+            self.src_var.set(os.path.normpath(str(folder)))
+        self.clear_appearance(message)
+
+    def select_model3d_path(self, path: str) -> tuple[str, str]:
+        """第 1 步「3D 模型」选择：接受 .pmx/.gltf/.glb 文件或含模型的目录。
+
+        :return: ``("applied", "")`` 或 ``("error", 原因)``。
+        """
+        result = scan_model3d(path)
+        if result.get("ok") and isinstance(result.get("model"), dict):
+            model = result["model"]
+            self._appearance = dict(model)
+            self._appearance_error = ""
+            self._model_preview = None
+            self.src_var.set(str(model.get("selected") or model.get("model_path") or ""))
+            name = _display_name_for_path(model.get("model_path") or "")
+            if self._id_auto or not self.id_var.get().strip():
+                self._set_id(self._slugify(name), auto=True)
+            if not self._voice_manual:
+                self._voice = self._auto_voice()
+                self.voice_var.set(self._voice["selected"] if self._voice else "")
+            self._reset_match_state()
+            self._invalidate_material()
+            if self._out_auto:
+                self._set_output(self.default_output_path(), auto=True)
+            self._refresh_summary()
+            self._notify("on_material_changed")
+            return "applied", ""
+        message = str(result.get("reason") or "没有找到可用的 3D 模型")
+        if path:
+            try:
+                self.src_var.set(os.path.normpath(str(path)))
+            except (OSError, ValueError):
+                pass
+        self.clear_appearance(message)
+        self._notify("on_material_changed")
+        return "error", message
+
     def auto_apply_appearance(self, folder: str) -> tuple[bool, str]:
         """给 smoke/自动化用：多个候选时取排序后第一个（界面上永远弹选择框）。"""
         candidates = self.look_appearance(folder)
         if not candidates:
             self.src_var.set(os.path.normpath(str(folder)))
-            self.clear_appearance()
+            self.clear_appearance("没找到 *.model3.json")
             return False, "没找到 *.model3.json"
         self.apply_appearance(candidates[0])
         return True, ""
 
-    def clear_appearance(self) -> None:
+    def clear_appearance(self, error: str = "") -> None:
         """选了个没有 model3.json 的目录：清掉旧外观，避免继续用上一轮的选择。"""
         self._appearance = None
+        self._appearance_error = str(error or "")
+        self._model_preview = None
+        self._reset_match_state()
         if not self._voice_manual:
             self._voice = None
             self.voice_var.set("")
         self._invalidate_material()
         self._refresh_summary()
+
+    # ---- Live2D hint / 模型库匹配 -------------------------------------
+
+    def _hint_for_dir(self, model_dir: str) -> dict | None:
+        """从 Live2D 模型目录算 hint（缓存）；live2dkit 不在或解析失败返回 None。"""
+        text = str(model_dir or "").strip()
+        if not text:
+            return None
+        key = ("dir", os.path.normcase(os.path.abspath(text)))
+        if key in self._hint_cache:
+            return self._hint_cache[key]
+        hint = None
+        backend_fn = getattr(self.backend, "hint_from_live2d", None)
+        if callable(backend_fn):
+            try:
+                result = backend_fn(text)
+                if isinstance(result, dict) and result.get("ok") and isinstance(result.get("hint"), dict):
+                    hint = result["hint"]
+            except Exception:  # noqa: BLE001 - hint 是可选增强，失败不影响打包
+                hint = None
+        if hint is None:
+            kit = _load_live2dkit()
+            if kit is not None:
+                try:
+                    built = kit.build_hint(text)
+                    if isinstance(built, dict) and built:
+                        hint = built
+                except Exception:  # noqa: BLE001
+                    hint = None
+        self._hint_cache[key] = hint
+        return hint
+
+    def current_hint(self) -> dict | None:
+        """当前会写进 v3 卡 ``contents.live2dHint`` 的 hint。
+
+        * Live2D 外观：来自选中的 Live2D 模型目录；
+        * 3D / 只有语音：来自第 4 步选中的 Live2D 模型库绑定（没有绑定就没有 hint）。
+        """
+        kind = self.appearance_kind
+        if kind == KIND_LIVE2D:
+            appearance = self._appearance if isinstance(self._appearance, dict) else {}
+            hint = appearance.get("hint")
+            if isinstance(hint, dict) and hint:
+                return hint
+            root = appearance.get("root")
+            if root:
+                hint = self._hint_for_dir(str(root))
+                if isinstance(self._appearance, dict):
+                    self._appearance["hint"] = hint
+                return hint
+            return None
+        selected = self._match_selected
+        if not selected or not isinstance(self._match, dict):
+            return None
+        entries = self._match.get("entries")
+        entry = entries.get(selected) if isinstance(entries, dict) else None
+        if not isinstance(entry, dict):
+            return None
+        kit = _load_live2dkit()
+        if kit is None:
+            return None
+        try:
+            hint = kit.build_hint(entry)
+        except Exception:  # noqa: BLE001
+            return None
+        return hint if isinstance(hint, dict) and hint else None
+
+    def _reset_match_selection(self) -> None:
+        self._match_selected = ""
+        self._match_choice = None
+        self._match_source = ""
+
+    def _reset_match_state(self) -> None:
+        self._match = None
+        self._reset_match_selection()
+
+    def set_library(self, folder: str, *, notify: bool = True) -> None:
+        """设置（或清空）Live2D 模型库目录；目录变了就清掉上一轮匹配与绑定。"""
+        raw = str(folder or "").strip()
+        value = os.path.normpath(raw) if raw else ""
+        changed = value != self._library_applied
+        self._library_applied = value
+        self._suppress_library_trace = True
+        try:
+            self.library_var.set(value)
+        finally:
+            self._suppress_library_trace = False
+        if not changed:
+            return
+        self._reset_match_state()
+        self._dir_report = None
+        self._prepare_error = ""
+        self._save_settings()
+        if notify:
+            self._notify("on_material_changed")
+
+    def _on_library_var_edited(self, *_args) -> None:
+        if self._suppress_library_trace:
+            return
+        if self._library_after is not None:
+            try:
+                self.after_cancel(self._library_after)
+            except (tk.TclError, ValueError):
+                pass
+        try:
+            self._library_after = self.after(450, self._commit_library_edit)
+        except tk.TclError:
+            self._library_after = None
+
+    def _commit_library_edit(self) -> None:
+        self._library_after = None
+        raw = self.library_var.get().strip()
+        value = os.path.normpath(raw) if raw else ""
+        if value == self._library_applied:
+            return
+        self.set_library(value)
+        if self._work_dir and not self.is_busy:
+            self.prepare_and_validate(revalidate=True)
+
+    def select_live2d_model(self, model_id: str) -> bool:
+        """第 4 步选一条候选绑定（空串 = 不绑定）；随后重新校验并带上 hint。"""
+        if self._preparing or self._packing:
+            return False
+        value = str(model_id or "")
+        ids = {item.get("modelId") for item in self.match_candidates()}
+        if value and value not in ids:
+            return False
+        self._match_choice = value
+        self._match_selected = value
+        self._match_source = "user" if value else ""
+        self._refresh_summary()
+        self._notify("on_material_changed")
+        self.prepare_and_validate(revalidate=True)
+        return True
+
+    def _apply_match_selection_policy(self) -> None:
+        """根据最新候选决定选中的绑定。
+
+        * 用户明确选过：以用户为准（候选人还在就一直保留；选「不绑定」就保持空）；
+        * 自动模式：只有一个候选且可信度为 high / medium 才自动选中；
+          多候选 / low 不自动选（界面提示「有 N 个候选，点开选择」）；
+        * 已经自动选中且仍在新候选里的，继续保留（避免带 hint 重匹配后来回抖）。
+        """
+        candidates = self.match_candidates()
+        by_id = {item.get("modelId"): item for item in candidates if item.get("modelId")}
+        choice = self._match_choice
+        if choice is not None:
+            if choice == "":
+                self._match_selected = ""
+                self._match_source = ""
+            elif choice in by_id:
+                self._match_selected = choice
+                self._match_source = "user"
+            else:
+                self._match_selected = ""
+                self._match_source = ""
+            return
+        selected = self._match_selected
+        if selected and selected in by_id:
+            self._match_source = self._match_source or "packager"
+            return
+        eligible = [
+            item for item in candidates if item.get("confidence") in ("high", "medium")
+        ]
+        if len(candidates) == 1 and len(eligible) == 1:
+            self._match_selected = str(eligible[0].get("modelId") or "")
+            self._match_source = "packager"
+        else:
+            self._match_selected = ""
+            self._match_source = ""
+
+    def _run_match(self, sources: dict) -> dict | None:
+        """后台线程：模型库扫描 + 匹配；任何失败都只是「没有匹配」，不影响校验/打包。"""
+        library = str(sources.get("library") or "")
+        if not library:
+            return None
+        result = {
+            "library": library,
+            "ran": False,
+            "candidates": [],
+            "entries": {},
+            "error": "",
+        }
+        kit = _load_live2dkit()
+        if kit is None:
+            result["error"] = "本机没有 Live2D 匹配组件；不影响打包"
+            return result
+        if not os.path.isdir(library):
+            result["error"] = f"模型库目录不存在：{library}"
+            return result
+        try:
+            index = kit.scan_library(library)
+        except Exception as exc:  # noqa: BLE001 - 模型库坏了也不挡打包
+            result["error"] = f"扫描模型库失败：{exc}"
+            return result
+        entries: dict = {}
+        models = index.get("models") if isinstance(index, dict) else index
+        if isinstance(models, list):
+            for entry in models:
+                if not isinstance(entry, dict):
+                    continue
+                model_id = entry.get("modelId")
+                if isinstance(model_id, str) and model_id and model_id not in entries:
+                    entries[model_id] = entry
+        manifest = {
+            "id": str(sources.get("card_id") or ""),
+            "name": str(sources.get("card_name") or ""),
+        }
+        hint = sources.get("hint")
+        if isinstance(hint, dict) and hint:
+            manifest["contents"] = {"live2dHint": hint}
+        try:
+            try:
+                matched = kit.match(str(sources.get("card_id") or ""), manifest, index)
+            except TypeError:
+                matched = kit.match(manifest, index)
+        except Exception as exc:  # noqa: BLE001
+            result["error"] = f"匹配失败：{exc}"
+            return result
+        result["candidates"] = normalize_match_candidates(matched)
+        result["entries"] = entries
+        result["ran"] = True
+        return result
+
+    def _preview_model(self, sources: dict) -> dict | None:
+        """后台线程：3D 模型（PMX）概况预览；pmxkit 不可用/太慢之外的失败都返回 None。"""
+        model = sources.get("model")
+        if not isinstance(model, dict) or model.get("type") != "pmx":
+            return None
+        path = str(model.get("path") or "")
+        if not path:
+            return None
+        try:
+            stat = os.stat(path)
+            key = (os.path.normcase(os.path.abspath(path)), int(stat.st_mtime_ns), int(stat.st_size))
+        except OSError:
+            return None
+        if key in self._preview_cache:
+            return self._preview_cache[key]
+        preview = None
+        try:
+            import pmxkit  # type: ignore[import-not-found]
+
+            analyze = getattr(pmxkit, "analyze", None)
+            if callable(analyze):
+                analysis = analyze(path)
+                if isinstance(analysis, dict):
+                    counts = analysis.get("counts") if isinstance(analysis.get("counts"), dict) else {}
+                    textures = analysis.get("textures") if isinstance(analysis.get("textures"), dict) else {}
+                    rig = analysis.get("rig") if isinstance(analysis.get("rig"), dict) else {}
+                    bones = rig.get("bones") if isinstance(rig.get("bones"), dict) else {}
+                    confidence = (
+                        rig.get("confidence") if isinstance(rig.get("confidence"), dict) else {}
+                    )
+                    key_bones = ("center", "upperBody", "neck", "head", "arm.L", "arm.R")
+                    resolved = 0
+                    for bone_name in key_bones:
+                        index = bones.get(bone_name)
+                        if (
+                            isinstance(index, int)
+                            and not isinstance(index, bool)
+                            and index >= 0
+                            and confidence.get(bone_name) != "low"
+                        ):
+                            resolved += 1
+                    expressions = (
+                        analysis.get("expressions")
+                        if isinstance(analysis.get("expressions"), dict)
+                        else {}
+                    )
+                    groups = (
+                        expressions.get("groups")
+                        if isinstance(expressions.get("groups"), dict)
+                        else {}
+                    )
+
+                    def _group_present(group_name):
+                        value = groups.get(group_name)
+                        return isinstance(value, list) and len(value) > 0
+
+                    preview = {
+                        "counts": {
+                            name: int(counts[name])
+                            for name in (
+                                "vertices",
+                                "triangles",
+                                "materials",
+                                "bones",
+                                "morphs",
+                                "rigidBodies",
+                                "joints",
+                            )
+                            if isinstance(counts.get(name), (int, float))
+                            and not isinstance(counts.get(name), bool)
+                        },
+                        "bytesDecoded": int(textures.get("bytesDecoded") or 0)
+                        if isinstance(textures.get("bytesDecoded"), (int, float))
+                        and not isinstance(textures.get("bytesDecoded"), bool)
+                        else 0,
+                        "textureUsed": int(textures.get("used") or 0)
+                        if isinstance(textures.get("used"), int)
+                            and not isinstance(textures.get("used"), bool)
+                            else 0,
+                        "warnings": len(analysis.get("warnings") or [])
+                        if isinstance(analysis.get("warnings"), list)
+                        else 0,
+                        "coverage": {
+                            "keyBones": f"{resolved}/{len(key_bones)}",
+                            "blink": _group_present("blink"),
+                            "mouth": _group_present("mouth"),
+                            "blush": _group_present("blush"),
+                        },
+                    }
+        except Exception:  # noqa: BLE001 - 预览失败只影响展示
+            preview = None
+        self._preview_cache[key] = preview
+        return preview
 
     # ---- 语音 ---------------------------------------------------------
 
@@ -750,7 +1504,11 @@ class PackTab(tk.Frame):
         self._voice = info
         self._voice_manual = True
         self.voice_var.set(selected)
+        if self.appearance_kind == KIND_VOICE and (self._id_auto or not self.id_var.get().strip()):
+            self._set_id(self._slugify(_display_name_for_path(selected)), auto=True)
         self._invalidate_material()
+        if self._out_auto:
+            self._set_output(self.default_output_path(), auto=True)
         self._refresh_summary()
         self._notify("on_material_changed")
 
@@ -768,15 +1526,17 @@ class PackTab(tk.Frame):
         return self._auto_voice()
 
     def _auto_voice(self) -> dict | None:
+        if self.appearance_kind == KIND_VOICE:
+            return None
         appearance = self._appearance
         if not appearance:
             return None
         bases: list[Path] = []
         try:
-            selected = Path(appearance["selected"])
-            root = Path(appearance["root"])
+            selected = Path(str(appearance.get("selected") or ""))
+            root = Path(str(appearance.get("root") or ""))
             bases = [selected, root, root.parent]
-        except (KeyError, TypeError):
+        except (KeyError, TypeError, ValueError):
             return None
         candidates: list[Path] = []
         for base in bases:
@@ -845,9 +1605,24 @@ class PackTab(tk.Frame):
         return found
 
     def material_sources(self) -> dict:
-        """组装临时目录需要的全部输入；不合格时给出人能照着做的原因。"""
-        if not self._appearance:
-            return {"ok": False, "reason": "还没有选择外观目录（第 1 步）"}
+        """组装临时目录 / 校验 / 打包需要的全部输入；不合格时给出人能照着做的原因。
+
+        外观类型决定内部格式（不暴露给用户）：
+
+        * Live2D：``fmt="auto"`` + ``live2d_hint``（由 core 的 auto 规则决定；
+          纯 Live2D 素材今天写 v2 内嵌，若将来 auto 改 v3 则只写 hint、不内嵌模型）；
+        * 3D：``fmt="3"``；PMX 传绝对路径（由 core 重排进 ``pmx/``，不手工拷贝），
+          glTF 把模型所在目录复制进临时素材目录的 ``model/``；
+        * 只有语音：``fmt="3"``，不带外观。
+
+        3D / 只有语音若在第 4 步绑定了 Live2D 模型，hint 取自绑定的模型（可选）。
+        """
+        kind = self.appearance_kind
+        appearance = self._appearance
+        if kind in (KIND_LIVE2D, KIND_MODEL3D):
+            problem = self.appearance_problem()
+            if problem:
+                return {"ok": False, "reason": problem}
         voice = self._voice or self._auto_voice()
         if not voice or not voice.get("ok"):
             missing = "、".join((voice or {}).get("missing") or [])
@@ -861,22 +1636,119 @@ class PackTab(tk.Frame):
             except OSError:
                 return 0
 
-        sig = (
-            str(self._appearance.get("root") or ""),
-            dir_mtime(self._appearance.get("root")),
-            str(self._appearance.get("entry") or ""),
+        def file_mtime(path_like) -> int:
+            try:
+                return int(os.stat(str(path_like)).st_mtime_ns)
+            except OSError:
+                return 0
+
+        fmt = "auto" if kind == KIND_LIVE2D else "3"
+        hint = self.current_hint()
+        meta = self.card_meta()
+        appearance_root = ""
+        model = None
+        pmx = ""
+        copy_root = ""
+        if kind == KIND_LIVE2D and isinstance(appearance, dict):
+            appearance_root = str(appearance.get("root") or "")
+        elif kind == KIND_MODEL3D and isinstance(appearance, dict):
+            model = {
+                "type": str(appearance.get("model_type") or "pmx"),
+                "path": str(appearance.get("model_path") or ""),
+                "name": str(appearance.get("name") or ""),
+                "copy_root": str(appearance.get("copy_root") or ""),
+            }
+            if model["type"] == "pmx":
+                pmx = model["path"]
+            else:
+                copy_root = model["copy_root"]
+        assembly_sig = (
+            kind,
+            appearance_root,
+            dir_mtime(appearance_root),
+            str(appearance.get("entry") or "") if isinstance(appearance, dict) else "",
+            model["path"] if model else "",
+            file_mtime(model["path"]) if model else 0,
+            copy_root,
+            dir_mtime(copy_root) if copy_root else 0,
             str(voice.get("root") or ""),
             dir_mtime(voice.get("root")),
             tuple(sorted(extra.items())),
         )
+        hint_key = (
+            json.dumps(hint, ensure_ascii=False, sort_keys=True, default=str)
+            if isinstance(hint, dict) and hint
+            else ""
+        )
+        validate_sig = (
+            fmt,
+            pmx,
+            hint_key,
+            str(meta.get("id") or ""),
+            str(meta.get("name") or ""),
+            self._library_applied,
+        )
         return {
             "ok": True,
-            "appearance_root": str(self._appearance["root"]),
+            "kind": kind,
+            "appearance_root": appearance_root,
+            "model": model,
+            "copy_root": copy_root,
             "voice_root": str(voice["root"]),
             "extra": extra,
-            "sig": sig,
+            "meta": meta,
+            "fmt": fmt,
+            "pmx": pmx or None,
+            "hint": hint,
+            "library": self._library_applied,
+            "card_id": str(meta.get("id") or ""),
+            "card_name": str(meta.get("name") or ""),
+            "assembly_sig": assembly_sig,
+            "validate_sig": validate_sig,
             "reason": "",
         }
+
+    # ---- 设置（记住上次选的 Live2D 模型库目录；smoke 不读不写） ----------
+
+    @staticmethod
+    def _settings_file() -> Path:
+        base = (
+            os.environ.get("APPDATA")
+            or os.environ.get("XDG_CONFIG_HOME")
+            or os.path.expanduser("~")
+        )
+        return Path(base) / "CardStudio" / "settings.json"
+
+    def _load_settings(self) -> dict:
+        if getattr(self.app, "smoke", False):
+            return {}
+        try:
+            with open(self._settings_file(), "r", encoding="utf-8-sig") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError, UnicodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _save_settings(self) -> None:
+        if getattr(self.app, "smoke", False):
+            return
+        try:
+            path = self._settings_file()
+            data: dict = {}
+            if path.is_file():
+                try:
+                    with open(path, "r", encoding="utf-8-sig") as handle:
+                        loaded = json.load(handle)
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except (OSError, ValueError, UnicodeError):
+                    data = {}
+            data["live2d_library"] = self._library_applied
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        except OSError:
+            pass
 
     # ---- 通用 ---------------------------------------------------------
 
@@ -888,6 +1760,9 @@ class PackTab(tk.Frame):
         self,
         *,
         folder: str | None = None,
+        kind: str | None = None,
+        model3d: str | None = None,
+        library_dir: str | None = None,
         voice_dir: str | None = None,
         out_path: str | None = None,
         card_id: str = "minimal",
@@ -897,8 +1772,21 @@ class PackTab(tk.Frame):
         view: str = "bust",
     ) -> None:
         """--smoke 用：填入一套确定的演示数据（不启动组装/校验，由向导驱动）。"""
+        target_kind = kind
+        if not target_kind:
+            if model3d:
+                target_kind = KIND_MODEL3D
+            elif folder:
+                target_kind = KIND_LIVE2D
+            else:
+                target_kind = self.appearance_kind
+        self.set_appearance_kind(target_kind)
+        if model3d:
+            self.select_model3d_path(str(model3d))
         if folder:
             self.auto_apply_appearance(folder)
+        if library_dir is not None:
+            self.set_library(str(library_dir), notify=False)
         if voice_dir:
             self.apply_voice(voice_dir)
         if out_path:
@@ -962,17 +1850,22 @@ class PackTab(tk.Frame):
     def default_output_path(self) -> str:
         """默认输出：用户选的素材目录同级 + ``<id>.lcard``。
 
-        临时目录是内部实现，不能把产物默认丢进 %TEMP%；优先用外观目录的父目录，
-        没有外观时退回语音目录的父目录。
+        临时目录是内部实现，不能把产物默认丢进 %TEMP%；Live2D 用模型目录的父目录，
+        3D 用模型所在目录的父目录，只有语音 / 没有外观时退回语音目录的父目录。
         """
+        kind = self.appearance_kind
         source = ""
-        if self._appearance:
+        if kind == KIND_MODEL3D and isinstance(self._appearance, dict):
+            source = str(self._appearance.get("root") or self._appearance.get("selected") or "")
+        elif kind == KIND_LIVE2D and isinstance(self._appearance, dict):
             source = str(self._appearance.get("selected") or "")
         if not source and self._voice:
             source = str(self._voice.get("selected") or "")
         if not source:
             return ""
-        card_id = self.id_var.get().strip() or self._slugify(Path(source).name)
+        card_id = self.id_var.get().strip() or self._slugify(
+            self.default_card_name() or _display_name_for_path(source)
+        )
         return str(Path(source).parent / f"{card_id}.lcard")
 
     def _on_out_edited(self, *_args) -> None:
@@ -1087,15 +1980,20 @@ class PackTab(tk.Frame):
             self._notify("on_prepare_error", sources["reason"])
             return
 
-        # 缓存：外观/语音根目录 + 目录 mtime 没变 → 不重拷 116 MB，只重跑校验。
+        # 缓存：组装输入（外观/语音/可选文件 + mtime）没变 → 不重拷，只重跑校验；
+        # 只有格式 / pmx / hint / 卡片信息 / 模型库变了（validate_sig）也复用临时目录。
         same = bool(
             self._work_dir
             and Path(self._work_dir).is_dir()
-            and self._work_sig == sources["sig"]
+            and self._work_sig == sources["assembly_sig"]
         )
         if same:
-            if revalidate or self._dir_report is None:
-                self._run_validate_only(sources["sig"])
+            if (
+                revalidate
+                or self._dir_report is None
+                or self._work_validate_sig != sources["validate_sig"]
+            ):
+                self._run_validate_only(sources)
             else:
                 self._notify("on_prepare_done", self._dir_report)
             return
@@ -1114,12 +2012,7 @@ class PackTab(tk.Frame):
 
         self._seq_validate += 1
         token = self._seq_validate
-        sig = sources["sig"]
-        snapshot = {
-            "appearance_root": sources["appearance_root"],
-            "voice_root": sources["voice_root"],
-            "extra": dict(sources["extra"]),
-        }
+        snapshot = self._validate_snapshot(sources)
 
         def worker(progress, is_cancelled):
             return self._assemble_and_validate(snapshot, progress, is_cancelled)
@@ -1128,13 +2021,43 @@ class PackTab(tk.Frame):
             self,
             worker,
             on_progress=self._on_prepare_progress,
-            on_done=lambda result: self._on_prepare_done(token, sig, result),
+            on_done=lambda result: self._on_prepare_done(token, sources, result),
             on_error=lambda exc, tb: self._on_prepare_error(token, exc, tb),
             name="cardstudio-prepare",
         )
         self._task.start()
 
-    def _run_validate_only(self, sig) -> None:
+    @staticmethod
+    def _validate_snapshot(sources: dict) -> dict:
+        """后台线程只读快照：不要把可变状态带进线程。"""
+        return {
+            "kind": sources.get("kind") or KIND_LIVE2D,
+            "appearance_root": sources.get("appearance_root") or "",
+            "model": dict(sources["model"]) if isinstance(sources.get("model"), dict) else None,
+            "copy_root": sources.get("copy_root") or "",
+            "voice_root": sources.get("voice_root") or "",
+            "extra": dict(sources.get("extra") or {}),
+            "meta": dict(sources.get("meta") or {}),
+            "fmt": sources.get("fmt") or "auto",
+            "pmx": sources.get("pmx"),
+            "hint": sources.get("hint"),
+            "library": sources.get("library") or "",
+            "card_id": sources.get("card_id") or "",
+            "card_name": sources.get("card_name") or "",
+        }
+
+    def _validate_with_sources(self, work_dir: str, snapshot: dict) -> dict:
+        """按 core.api.validate 的签名校验组装目录（fmt / pmx / live2d_hint 都传）。"""
+        return self.backend.validate(
+            work_dir,
+            mode="dir",
+            meta=snapshot.get("meta"),
+            fmt=snapshot.get("fmt"),
+            pmx=snapshot.get("pmx"),
+            live2d_hint=snapshot.get("hint"),
+        )
+
+    def _run_validate_only(self, sources: dict) -> None:
         """复用已组装好的临时目录，只重新跑一次目录校验（不进复制循环）。"""
         work_dir = self._work_dir
         if not work_dir:
@@ -1149,11 +2072,12 @@ class PackTab(tk.Frame):
 
         self._seq_validate += 1
         token = self._seq_validate
+        snapshot = self._validate_snapshot(sources)
 
         def worker(progress, is_cancelled):
             if is_cancelled():
                 raise PrepareCancelled()
-            report = self.backend.validate(work_dir, mode="dir")
+            report = self._validate_with_sources(work_dir, snapshot)
             return {
                 "ok": True,
                 "work_dir": work_dir,
@@ -1162,12 +2086,15 @@ class PackTab(tk.Frame):
                 "reused": True,
                 "linked": 0,
                 "copied": 0,
+                "match": self._run_match(snapshot),
+                "preview": self._preview_model(snapshot),
+                "hint_used": snapshot.get("hint"),
             }
 
         self._task = BackgroundTask(
             self,
             worker,
-            on_done=lambda result: self._on_prepare_done(token, sig, result),
+            on_done=lambda result: self._on_prepare_done(token, sources, result),
             on_error=lambda exc, tb: self._on_prepare_error(token, exc, tb),
             name="cardstudio-revalidate",
         )
@@ -1177,15 +2104,26 @@ class PackTab(tk.Frame):
         """后台线程：硬链接（跨卷回落复制）素材 → 校验。失败/取消删掉半成品临时目录。"""
         base = Path(tempfile.mkdtemp(prefix="cardstudio-wizard-"))
         try:
-            live2d = base / LIVE2D_DIR
             vits = base / VOICE_DIR
-            live2d.mkdir(parents=True, exist_ok=True)
             vits.mkdir(parents=True, exist_ok=True)
+            kind = sources.get("kind") or KIND_LIVE2D
 
             plan: list[tuple[str, Path]] = []
-            for src, rel in _walk_files(Path(sources["appearance_root"])):
-                plan.append((src, live2d / rel))
-            for src, rel in _walk_files(Path(sources["voice_root"])):
+            appearance_root = str(sources.get("appearance_root") or "")
+            if kind == KIND_LIVE2D and appearance_root:
+                live2d = base / LIVE2D_DIR
+                live2d.mkdir(parents=True, exist_ok=True)
+                for src, rel in _walk_files(Path(appearance_root)):
+                    plan.append((src, live2d / rel))
+            copy_root = str(sources.get("copy_root") or "")
+            if kind == KIND_MODEL3D and copy_root:
+                # glTF 没有 pmx= 通道：把模型所在目录复制进临时素材目录的 model/，
+                # 由 core 的 find_gltf 自动识别（相对路径 / 贴图引用保持不变）。
+                model_root = base / "model"
+                model_root.mkdir(parents=True, exist_ok=True)
+                for src, rel in _walk_files(Path(copy_root)):
+                    plan.append((src, model_root / rel))
+            for src, rel in _walk_files(Path(str(sources.get("voice_root") or ""))):
                 plan.append((src, vits / rel))
 
             total = 0
@@ -1238,7 +2176,7 @@ class PackTab(tk.Frame):
 
             if is_cancelled():
                 raise PrepareCancelled()
-            report = self.backend.validate(str(base), mode="dir")
+            report = self._validate_with_sources(str(base), sources)
             return {
                 "ok": True,
                 "work_dir": str(base),
@@ -1247,6 +2185,9 @@ class PackTab(tk.Frame):
                 "linked": linked,
                 "copied": copied,
                 "reused": False,
+                "match": self._run_match(sources),
+                "preview": self._preview_model(sources),
+                "hint_used": sources.get("hint"),
             }
         except BaseException:
             shutil.rmtree(base, ignore_errors=True)
@@ -1267,7 +2208,7 @@ class PackTab(tk.Frame):
         )
         self._notify("on_prepare_progress", done_i, total_i, current)
 
-    def _on_prepare_done(self, token: int, sig, result) -> None:
+    def _on_prepare_done(self, token: int, sources, result) -> None:
         if token != self._seq_validate:
             if (
                 isinstance(result, dict)
@@ -1282,7 +2223,11 @@ class PackTab(tk.Frame):
             self._on_prepare_error(token, RuntimeError("组装结果无法识别"), "")
             return
         self._work_dir = str(result.get("work_dir") or "")
-        self._work_sig = sig
+        self._work_sig = sources.get("assembly_sig")
+        self._work_validate_sig = sources.get("validate_sig")
+        self._model_preview = result.get("preview") if isinstance(result.get("preview"), dict) else None
+        if "match" in result:
+            self._apply_match_result(result.get("match"))
         report = self._sanitize_report(result.get("report"), self._work_dir)
         self._dir_report = report
         self.issues.set_report(self._dir_report)
@@ -1306,6 +2251,38 @@ class PackTab(tk.Frame):
         )
         self._refresh_summary()
         self._notify("on_prepare_done", self._dir_report)
+        # 自动选中绑定后 hint 变了（3D / 只有语音）→ 立即带 hint 重新校验一次；
+        # 第二轮匹配会保留已选中的绑定，不会再抖动。
+        used_hint = result.get("hint_used")
+        new_hint = self.current_hint()
+        if (
+            not self._preparing
+            and not self._packing
+            and new_hint != used_hint
+        ):
+            try:
+                self.after(10, self._reschedule_validate)
+            except tk.TclError:
+                pass
+
+    def _apply_match_result(self, match) -> None:
+        """写入最新匹配结果并决定绑定（保留用户手选 / 单个 high|medium 自动选）。"""
+        previous_library = ""
+        if isinstance(self._match, dict):
+            previous_library = str(self._match.get("library") or "")
+        if not isinstance(match, dict):
+            self._match = None
+            return
+        if str(match.get("library") or "") != previous_library:
+            # 模型库在别处被改了：旧的用户手选不再作数，重新按规则来。
+            self._reset_match_selection()
+        self._match = match
+        self._apply_match_selection_policy()
+
+    def _reschedule_validate(self) -> None:
+        if self._preparing or self._packing:
+            return
+        self.prepare_and_validate(revalidate=True)
 
     @staticmethod
     def _sanitize_report(report, work_dir: str | None) -> dict:
@@ -1366,6 +2343,7 @@ class PackTab(tk.Frame):
         path = self._work_dir
         self._work_dir = None
         self._work_sig = None
+        self._work_validate_sig = None
         if path:
             shutil.rmtree(path, ignore_errors=True)
 
@@ -1374,6 +2352,7 @@ class PackTab(tk.Frame):
         self._dir_report = None
         self._prepare_error = ""
         self._pack_attempted = False
+        self._model_preview = None
         self._set_progress(0, 100, "—")
         self._set_progress_text("尚未校验：素材已更新，进第 4 步会自动重新组装并检查。")
         self.issues.set_guide_text(LANDING_GUIDE)
@@ -1389,6 +2368,8 @@ class PackTab(tk.Frame):
             return "正在打包…"
         if self._preparing:
             return "正在准备素材…"
+        if self.library_pending():
+            return "正在应用模型库目录…"
         sources = self.material_sources()
         if not sources["ok"]:
             return sources["reason"]
@@ -1442,19 +2423,37 @@ class PackTab(tk.Frame):
             ):
                 return
 
-        # meta 的键名没有硬性规定，按核心引擎 pack 的 docstring 约定传
-        # （id/name/subtitle/author/view_hint）；core 与 mock 都认这套键。
-        meta = {
-            "id": self.id_var.get().strip(),
-            "name": self.name_var.get().strip(),
-            "subtitle": self.subtitle_var.get().strip(),
-            "author": self.author_var.get().strip(),
-            "view_hint": self.view_var.get() or "auto",
-        }
+        # 打包参数统一从 material_sources 取（meta / fmt / pmx / hint），与校验同源。
+        sources = self.material_sources()
+        if not sources["ok"]:
+            self.app.set_status("暂不能打包：" + sources["reason"])
+            self._set_progress_text("尚未开始：" + sources["reason"])
+            return
+        meta = dict(sources["meta"])
+        pack_fmt = sources["fmt"]
+        pack_pmx = sources["pmx"]
+        pack_hint = sources["hint"]
+        match = self._match if isinstance(self._match, dict) else {}
+        selected = self._match_selected
+        candidate = next(
+            (item for item in self.match_candidates() if item.get("modelId") == selected),
+            None,
+        )
+        self._pack_binding = None
+        if selected:
+            self._pack_binding = {
+                "card_id": str(meta.get("id") or ""),
+                "modelId": selected,
+                "confidence": (candidate or {}).get("confidence") or "low",
+                "basis": list((candidate or {}).get("basis") or []),
+                "source": "user" if self._match_source == "user" else "packager",
+            }
 
         self._cancel_requested = False
         self._pack_result = None
         self._pack_attempted = True
+        self._bindings_path = ""
+        self._bindings_error = ""
         self._packing = True
         self._set_cancel_enabled(True)
         self._set_progress(0, 100, "0%")
@@ -1467,7 +2466,14 @@ class PackTab(tk.Frame):
 
         def work(progress, is_cancelled):
             return self.backend.pack(
-                src, out, meta=meta, progress=progress, cancel=is_cancelled
+                src,
+                out,
+                meta=meta,
+                progress=progress,
+                cancel=is_cancelled,
+                fmt=pack_fmt,
+                pmx=pack_pmx,
+                live2d_hint=pack_hint,
             )
 
         self._pack_task = BackgroundTask(
@@ -1479,6 +2485,39 @@ class PackTab(tk.Frame):
             name="cardstudio-pack",
         )
         self._pack_task.start()
+
+    def _write_bindings(self, out_path: str) -> None:
+        """打包成功后，把选中的 Live2D 绑定写到产物同目录的 ``bindings.json``。
+
+        ``write_bindings`` 会合并磁盘上已有的绑定、保留用户手选条目；失败只在结果页
+        提示，不影响产物本身。
+        """
+        self._bindings_path = ""
+        self._bindings_error = ""
+        binding = self._pack_binding
+        if not isinstance(binding, dict) or not binding.get("modelId"):
+            return
+        card_id = str(binding.get("card_id") or "")
+        if not card_id:
+            return
+        kit = _load_live2dkit()
+        writer = getattr(kit, "write_bindings", None) if kit is not None else None
+        if not callable(writer):
+            self._bindings_error = "本机没有 Live2D 绑定组件，未写 bindings.json"
+            return
+        entry = {
+            "modelId": str(binding.get("modelId") or ""),
+            "confidence": str(binding.get("confidence") or "low"),
+            "basis": list(binding.get("basis") or []),
+            "source": "user" if binding.get("source") == "user" else "packager",
+        }
+        path = os.path.join(os.path.dirname(os.path.abspath(out_path)), "bindings.json")
+        try:
+            writer(path, {"version": 1, "bindings": {card_id: entry}})
+        except Exception as exc:  # noqa: BLE001 - 现有文件损坏 / 无写权限都不影响产物
+            self._bindings_error = f"写绑定文件失败：{exc}"
+            return
+        self._bindings_path = path
 
     def _on_pack_progress(self, done, total, current) -> None:
         if not self._packing:
@@ -1523,6 +2562,7 @@ class PackTab(tk.Frame):
             return
 
         out_path = result.get("out_path") or self.out_var.get()
+        self._write_bindings(out_path)
         self._set_progress(100, 100, "100%")
         self._set_progress_text(
             f"打包完成：{human_bytes(result.get('bytes') or 0)} · "
@@ -1702,9 +2742,18 @@ class PackTab(tk.Frame):
     def _refresh_summary(self) -> None:
         appearance = self._appearance
         voice = self._voice
-        self.summary_vars["src"].set(
-            (appearance or {}).get("selected") or self.src_var.get().strip() or "—（未选择）"
-        )
+        kind = self.appearance_kind
+        if kind == KIND_VOICE:
+            src_text = "不做外观（只有语音）"
+        elif kind == KIND_MODEL3D and isinstance(appearance, dict):
+            src_text = "3D 模型：" + str(appearance.get("name") or appearance.get("selected") or "—")
+        elif kind == KIND_MODEL3D:
+            src_text = self.src_var.get().strip() or "—（未选择 3D 模型）"
+        else:
+            src_text = (
+                (appearance or {}).get("selected") or self.src_var.get().strip() or "—（未选择）"
+            )
+        self.summary_vars["src"].set(src_text)
         if voice:
             prefix = "（自动）" if voice.get("auto") and not voice.get("manual") else ""
             self.summary_vars["voice"].set(
@@ -1716,8 +2765,8 @@ class PackTab(tk.Frame):
         name = self.name_var.get().strip()
         if name:
             self.summary_vars["name"].set(name)
-        elif appearance:
-            self.summary_vars["name"].set(f"（留空）{Path(appearance['selected']).name}")
+        elif appearance or voice:
+            self.summary_vars["name"].set(f"（留空）{self.default_card_name()}")
         else:
             self.summary_vars["name"].set("—")
         self.summary_vars["view"].set(
@@ -1761,9 +2810,18 @@ __all__ = [
     "human_bytes",
     "open_path_folder",
     "scan_model_candidates",
+    "scan_model3d",
     "inspect_model",
     "find_voice_root",
     "inspect_voice",
+    "normalize_match_candidates",
+    "describe_basis",
+    "CONFIDENCE_LABELS",
+    "BASIS_LABELS",
+    "KIND_LIVE2D",
+    "KIND_MODEL3D",
+    "KIND_VOICE",
+    "APPEARANCE_KINDS",
     "ID_RE",
     "RESERVED_IDS",
     "VIEW_HINTS",

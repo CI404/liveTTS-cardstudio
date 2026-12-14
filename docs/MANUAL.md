@@ -232,4 +232,5 @@ Live2D 模型由用户单独导入 App、卡片用 `live2dHint` 指向它。
 - v3 卡会带 `rig.json` / `expressions.json` / `materials.json` / `idle.json`（PMX 烘焙）和 `report.json`
 - **v3 的 PMX / glTF / image 卡允许中文文件名**；v2 的 Live2D 卡仍要求 ASCII（`E7002`）
 
-向导界面这一版还是按 v2（Live2D 内嵌）走，v3 走命令行。
+向导界面也已支持 v3：第 1 步的「外观类型」选 **3D 模型（PMX / glTF）** 或 **只有语音** 就会打 v3 卡；
+选 **Live2D 模型** 保持旧的 v2（内嵌）路径。第 4 步的「可选：绑定 Live2D 模型」折叠区用来做匹配。

@@ -30,17 +30,33 @@ try:  # 允许 gui.app 以脚本或包两种方式导入
     from . import theme
     from . import widgets
     from .issues_view import IssuesView
-    from .pack_tab import human_bytes, open_path_folder
+    from .pack_tab import (
+        CONFIDENCE_LABELS,
+        KIND_LIVE2D,
+        KIND_MODEL3D,
+        KIND_VOICE,
+        describe_basis,
+        human_bytes,
+        open_path_folder,
+    )
 except ImportError:  # pragma: no cover
     import theme  # type: ignore[no-redef]
     import widgets  # type: ignore[no-redef]
     from issues_view import IssuesView  # type: ignore[no-redef]
-    from pack_tab import human_bytes, open_path_folder  # type: ignore[no-redef]
+    from pack_tab import (  # type: ignore[no-redef]
+        CONFIDENCE_LABELS,
+        KIND_LIVE2D,
+        KIND_MODEL3D,
+        KIND_VOICE,
+        describe_basis,
+        human_bytes,
+        open_path_folder,
+    )
 
 
 #: (序号, 标题, 步骤条说明)
 STEPS = (
-    (1, "上传外观", "选择含 .model3.json 的模型文件夹"),
+    (1, "上传外观", "选 Live2D / 3D 模型，或只打语音"),
     (2, "上传语音", "选择含 meta.json 和 .ms 的语音包"),
     (3, "卡片信息", "填 ID 和名字，选画面取景"),
     (4, "检查素材", "自动校验，确认没有红色错误"),
@@ -64,6 +80,27 @@ _PTH_GUIDE = (
 )
 
 _EMPTY_GUIDE = "这个目录里没有语音模型。语音包需要有 meta.json + text2dur.ms + mel2wav.ms 三个文件。"
+
+_COUNT_LABELS = (
+    ("vertices", "顶点"),
+    ("triangles", "三角面"),
+    ("materials", "材质"),
+    ("bones", "骨骼"),
+    ("morphs", "表情"),
+)
+
+
+def _counts_brief(counts) -> str:
+    """把模型概况 counts 压成一行中文（不向用户暴露 counts 这种字段名）。"""
+    if not isinstance(counts, dict):
+        return ""
+    parts = []
+    for key, label in _COUNT_LABELS:
+        value = counts.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        parts.append(f"{label} {int(value):,}")
+    return " · ".join(parts)
 
 
 class PackWizard(tk.Toplevel):
@@ -90,8 +127,10 @@ class PackWizard(tk.Toplevel):
         self._hover_step = 0
         self._s3_report_token = None
         self._s3_issues: IssuesView | None = None
+        self._s4_fold = None
+        self._s4_bind_list = None
+        self._result_fold = None
         self._chooser: "ModelChooser | None" = None
-        self._s1_error = ""
         self._pending_result = None
         self._result_after = None
 
@@ -309,31 +348,51 @@ class PackWizard(tk.Toplevel):
         frame = self._step_frame()
         self._heading(
             frame, "上传外观",
-            "选择 Live2D 模型文件夹，里面有 .model3.json；也可以直接选整个素材根目录。",
+            "先选你有哪些外观；没有外观也可以只打语音卡。",
         ).grid(row=0, column=0, sticky="w")
 
+        type_row = tk.Frame(frame, bg=theme.PANEL)
+        type_row.grid(row=1, column=0, sticky="w", pady=(theme.px(12), 0))
+        tk.Label(
+            type_row, text="外观类型", bg=theme.PANEL, fg=theme.TEXT_SUB,
+            font=theme.SMALL, anchor="w",
+        ).pack(side="left", padx=(0, theme.px(10)))
+        widgets.Segmented(
+            type_row,
+            self.controller.kind_var,
+            (
+                (KIND_LIVE2D, "Live2D 模型"),
+                (KIND_MODEL3D, "3D 模型（PMX / glTF）"),
+                (KIND_VOICE, "只有语音"),
+            ),
+            surface=theme.PANEL,
+        ).pack(side="left")
+
         row = tk.Frame(frame, bg=theme.PANEL)
-        row.grid(row=1, column=0, sticky="ew", pady=(theme.px(14), 0))
+        self._s1_row = row
+        row.grid(row=2, column=0, sticky="ew", pady=(theme.px(12), 0))
         row.grid_columnconfigure(0, weight=1)
         self._s1_entry = widgets.DarkEntry(
             row, textvariable=self.controller.src_var, font=theme.BODY
         )
         self._s1_entry.grid(row=0, column=0, sticky="ew", padx=(0, theme.px(8)))
         self._s1_entry.bind("<Return>", lambda _e: self._rescan_appearance())
-        widgets.PrimaryButton(
+        self._s1_pick_btn = widgets.PrimaryButton(
             row, text="选择文件夹…", command=self._browse_appearance, height=36, padx=16
-        ).grid(row=0, column=1, padx=(0, theme.px(8)))
-        widgets.GhostButton(
+        )
+        self._s1_pick_btn.grid(row=0, column=1, padx=(0, theme.px(8)))
+        self._s1_alt_btn = widgets.GhostButton(
             row, text="重新识别", command=self._rescan_appearance, height=36
-        ).grid(row=0, column=2)
+        )
+        self._s1_alt_btn.grid(row=0, column=2)
 
         box, self._s1_status, self._s1_detail = self._status_box(frame)
-        box.grid(row=2, column=0, sticky="ew", pady=(theme.px(16), 0))
+        box.grid(row=3, column=0, sticky="ew", pady=(theme.px(16), 0))
         self._s1_note = tk.Label(
             frame, text="", bg=theme.PANEL, fg=theme.TEXT_DIM, font=theme.SMALL,
             anchor="w", justify="left", wraplength=theme.px(600),
         )
-        self._s1_note.grid(row=3, column=0, sticky="ew", pady=(theme.px(10), 0))
+        self._s1_note.grid(row=4, column=0, sticky="ew", pady=(theme.px(10), 0))
         return frame
 
     # ---- 第 2 步：上传语音 --------------------------------------------
@@ -476,7 +535,7 @@ class PackWizard(tk.Toplevel):
 
     def _build_step_4(self) -> tk.Frame:
         frame = self._step_frame()
-        frame.grid_rowconfigure(3, weight=1)
+        frame.grid_rowconfigure(5, weight=1)
 
         head = tk.Frame(frame, bg=theme.PANEL)
         head.grid(row=0, column=0, sticky="ew")
@@ -495,14 +554,80 @@ class PackWizard(tk.Toplevel):
         )
         self._s4_source.grid(row=1, column=0, sticky="ew", pady=(theme.px(4), 0))
 
+        self._s4_model = tk.Label(
+            frame, text="", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
+            anchor="w", justify="left", wraplength=theme.px(600),
+        )
+        self._s4_model.grid(row=2, column=0, sticky="ew", pady=(theme.px(3), 0))
+        self._s4_model.grid_remove()
+
         self._s4_note = tk.Label(
             frame, text="", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
             anchor="w", justify="left", wraplength=theme.px(600),
         )
-        self._s4_note.grid(row=2, column=0, sticky="ew", pady=(theme.px(8), 0))
+        self._s4_note.grid(row=3, column=0, sticky="ew", pady=(theme.px(6), 0))
+
+        # 可选：绑定 Live2D 模型（默认收起；不填目录 = 完全跳过，不影响下一步）
+        self._s4_fold = widgets.Fold(
+            frame, title="可选：绑定 Live2D 模型", surface=theme.PANEL,
+            body_surface=theme.PANEL,
+        )
+        self._s4_fold.grid(row=4, column=0, sticky="ew", pady=(theme.px(6), 0))
+        fold_body = self._s4_fold.body
+
+        lib_row = tk.Frame(fold_body, bg=theme.PANEL)
+        lib_row.grid(row=0, column=0, sticky="ew", pady=(theme.px(8), 0))
+        lib_row.grid_columnconfigure(0, weight=1)
+        self._s4_lib_entry = widgets.DarkEntry(
+            lib_row, textvariable=self.controller.library_var, font=theme.SMALL
+        )
+        self._s4_lib_entry.grid(row=0, column=0, sticky="ew", padx=(0, theme.px(8)))
+        self._s4_lib_entry.bind("<Return>", lambda _e: self._rescan_library())
+        self._s4_lib_entry.bind("<FocusOut>", lambda _e: self._on_library_focus_out())
+        widgets.GhostButton(
+            lib_row, text="选择文件夹…", command=self._browse_library, height=30
+        ).grid(row=0, column=1, padx=(0, theme.px(6)))
+        widgets.GhostButton(
+            lib_row, text="重新匹配", command=self._rescan_library, height=30
+        ).grid(row=0, column=2)
+
+        self._s4_bind_summary = tk.Label(
+            fold_body, text="", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
+            anchor="w", justify="left", wraplength=theme.px(590),
+        )
+        self._s4_bind_summary.grid(
+            row=1, column=0, sticky="ew", pady=(theme.px(8), 0)
+        )
+
+        self._s4_bind_list = tk.Listbox(
+            fold_body,
+            height=1,
+            bg=theme.PANEL_2,
+            fg=theme.TEXT,
+            selectbackground=theme.ACCENT_DK,
+            selectforeground=theme.ON_ACCENT,
+            highlightthickness=0,
+            bd=0,
+            activestyle="none",
+            font=theme.SMALL,
+            exportselection=False,
+        )
+        self._s4_bind_list.grid(
+            row=2, column=0, sticky="ew", pady=(theme.px(6), 0)
+        )
+        self._s4_bind_list.bind("<<ListboxSelect>>", self._on_binding_pick)
+        self._s4_bind_list.grid_remove()
+
+        bind_actions = tk.Frame(fold_body, bg=theme.PANEL)
+        bind_actions.grid(row=3, column=0, sticky="w", pady=(theme.px(6), 0))
+        self._s4_unbind_btn = widgets.GhostButton(
+            bind_actions, text="不绑定", command=self._clear_binding, height=28, padx=12
+        )
+        self._s4_unbind_btn.pack(side="left")
+        self._s4_unbind_btn.pack_forget()
 
         box = tk.Frame(frame, bg=theme.PANEL)
-        box.grid(row=3, column=0, sticky="nsew", pady=(theme.px(8), 0))
+        box.grid(row=5, column=0, sticky="nsew", pady=(theme.px(8), 0))
         box.grid_rowconfigure(0, weight=1)
         box.grid_columnconfigure(0, weight=1)
         self._s4_issues = IssuesView(box, context="pack")
@@ -522,7 +647,7 @@ class PackWizard(tk.Toplevel):
         summary.grid_columnconfigure(1, weight=1)
         self._s5_summary: dict[str, tk.Label] = {}
         for index, (caption, key) in enumerate(
-            (("外观", "src"), ("语音", "voice"), ("卡片", "id"))
+            (("外观", "src"), ("语音", "voice"), ("卡片", "id"), ("Live2D 绑定", "binding"))
         ):
             tk.Label(
                 summary, text=caption, bg=theme.PANEL, fg=theme.TEXT_DIM,
@@ -769,46 +894,93 @@ class PackWizard(tk.Toplevel):
     # ==================================================================
 
     def _refresh_step1(self) -> None:
-        appearance = self.controller.appearance
-        src = self.controller.src_var.get().strip()
-        if appearance is None:
-            if src and self._s1_error:
-                self._s1_status.configure(text="✖ " + self._s1_error, fg=theme.ERROR)
-                self._s1_detail.configure(
-                    text="可以选模型目录本身，也可以选整个素材根目录（里面有 live2d/ 也行）。"
-                )
-            else:
-                self._s1_status.configure(text="还没有选择外观目录。", fg=theme.TEXT_SUB)
-                self._s1_detail.configure(
-                    text="点「选择文件夹…」，或把路径粘进输入框后点「重新识别」。"
-                )
+        controller = self.controller
+        kind = controller.appearance_kind
+        if kind == KIND_VOICE:
+            self._s1_row.grid_remove()
+            self._s1_status.configure(text="✓ 这张卡不做外观", fg=theme.OK)
+            self._s1_detail.configure(
+                text="只打包语音、人格和台词；导入后沿用宿主 / 内置外观。"
+            )
             self._s1_note.configure(text="")
             return
 
-        stats = appearance.get("stats") or {}
-        self._s1_error = ""
-        if stats.get("error"):
-            self._s1_status.configure(text="✖ 模型清单无法解析", fg=theme.ERROR)
-            self._s1_detail.configure(text=str(stats["error"]))
+        self._s1_row.grid()
+        if kind == KIND_MODEL3D:
+            self._s1_pick_btn.configure(
+                text="选择模型文件…", command=self._browse_model_file
+            )
+            self._s1_alt_btn.configure(
+                text="选择文件夹…", command=self._browse_model_folder
+            )
+            empty_text = "还没有选择 3D 模型。"
+            empty_detail = (
+                "点「选择模型文件…」选 .pmx / .gltf / .glb，"
+                "或「选择文件夹…」选模型所在目录（自动取第一个模型）。"
+            )
         else:
-            self._s1_status.configure(
-                text=f"✓ 已识别模型入口：{appearance.get('label') or appearance.get('entry')}",
-                fg=theme.OK,
+            self._s1_pick_btn.configure(
+                text="选择文件夹…", command=self._browse_appearance
             )
-            summary = (
-                f"贴图 {stats.get('textures', 0)} 张 · 动作 {stats.get('motions', 0)} 组 · "
-                f"目录 {human_bytes(stats.get('size') or 0)}"
+            self._s1_alt_btn.configure(
+                text="重新识别", command=self._rescan_appearance
             )
-            missing = stats.get("missing") or []
-            if missing:
-                summary += f" · ⚠ 缺 {len(missing)} 个贴图文件（{missing[0]} 等）"
-            self._s1_detail.configure(text=summary)
+            empty_text = "还没有选择 Live2D 模型。"
+            empty_detail = (
+                "点「选择文件夹…」选含 .model3.json 的目录，"
+                "或把路径粘进输入框后点「重新识别」。"
+            )
 
-        notes = [f"组装后放在临时目录的 live2d/{appearance.get('entry')}。"]
-        voice = self.controller.voice
+        appearance = controller.appearance
+        src = controller.src_var.get().strip()
+        error = controller.appearance_error
+        if not appearance:
+            if src and error:
+                self._s1_status.configure(text="✖ " + error, fg=theme.ERROR)
+                self._s1_detail.configure(text=empty_detail)
+            else:
+                self._s1_status.configure(text=empty_text, fg=theme.TEXT_SUB)
+                self._s1_detail.configure(text=empty_detail)
+            self._s1_note.configure(text="")
+            return
+
+        notes: list[str] = []
+        if kind == KIND_LIVE2D:
+            stats = appearance.get("stats") or {}
+            if stats.get("error"):
+                self._s1_status.configure(text="✖ 模型清单无法解析", fg=theme.ERROR)
+                self._s1_detail.configure(text=str(stats["error"]))
+            else:
+                self._s1_status.configure(
+                    text=f"✓ 已识别模型入口：{appearance.get('label') or appearance.get('entry')}",
+                    fg=theme.OK,
+                )
+                summary = (
+                    f"贴图 {stats.get('textures', 0)} 张 · 动作 {stats.get('motions', 0)} 组 · "
+                    f"目录 {human_bytes(stats.get('size') or 0)}"
+                )
+                missing = stats.get("missing") or []
+                if missing:
+                    summary += f" · ⚠ 缺 {len(missing)} 个贴图文件（{missing[0]} 等）"
+                self._s1_detail.configure(text=summary)
+            notes.append("Live2D 模型会一起打进卡，导入后直接可用。")
+        else:
+            name = appearance.get("name") or "模型"
+            model_type = (
+                "PMX 模型" if appearance.get("model_type") == "pmx" else "glTF 模型"
+            )
+            self._s1_status.configure(text=f"✓ 已识别 3D 模型：{name}", fg=theme.OK)
+            detail = f"{model_type} · 文件 {human_bytes(appearance.get('size') or 0)}"
+            brief = self._preview_brief()
+            if brief:
+                detail += " · " + brief
+            self._s1_detail.configure(text=detail)
+            notes.append("打包时会一并带上模型引用的贴图；源模型文件不会被改动。")
+
+        voice = controller.voice
         if voice and voice.get("auto"):
             notes.append(f"检测到同目录的 vits/，第 2 步会自动使用：{voice.get('root')}")
-        extra = self.controller.optional_files()
+        extra = controller.optional_files()
         if extra:
             names = []
             if extra.get("persona"):
@@ -824,9 +996,15 @@ class PackWizard(tk.Toplevel):
         auto_source = self.controller.auto_voice_source()
         if not voice:
             self._s2_status.configure(text="还没有选择语音包目录。", fg=theme.TEXT_SUB)
-            self._s2_detail.configure(
-                text="如果第 1 步选的是整个素材根目录（里面有 vits/），这里会自动满足。"
-            )
+            if self.controller.appearance_kind == KIND_VOICE:
+                self._s2_detail.configure(
+                    text="点「选择文件夹…」选语音包（里面有 meta.json + text2dur.ms + mel2wav.ms），"
+                    "或选上一层含 vits/ 的目录。"
+                )
+            else:
+                self._s2_detail.configure(
+                    text="如果第 1 步选的是整个素材根目录（里面有 vits/），这里会自动满足。"
+                )
             self._s2_guide_box.grid_remove()
             self._s2_auto_btn.grid_remove()
             return
@@ -885,15 +1063,16 @@ class PackWizard(tk.Toplevel):
 
     def _refresh_step3(self) -> None:
         self._refresh_id()
-        selected = ""
-        if self.controller.appearance:
-            selected = str(self.controller.appearance.get("selected") or "")
-        if selected:
+        controller = self.controller
+        default_name = ""
+        if controller.appearance or controller.voice:
+            default_name = controller.default_card_name()
+        if default_name and default_name != "card":
             self._s3_name_hint.configure(
-                text=f"可留空：留空时用素材目录名「{Path(selected).name}」。"
+                text=f"可留空：留空时用「{default_name}」。"
             )
         else:
-            self._s3_name_hint.configure(text="可留空；第 1 步选好素材后会用目录名。")
+            self._s3_name_hint.configure(text="可留空；选好素材后会自动起一个名字。")
         extra = self.controller.optional_files()
         found = []
         if extra.get("persona"):
@@ -923,16 +1102,31 @@ class PackWizard(tk.Toplevel):
             )
 
     def _refresh_step4(self) -> None:
-        appearance = self.controller.appearance or {}
-        voice = self.controller.voice or {}
-        app_text = appearance.get("selected") or "—"
+        controller = self.controller
+        kind = controller.appearance_kind
+        appearance = controller.appearance or {}
+        voice = controller.voice or {}
         voice_text = voice.get("selected") or voice.get("root") or "—"
-        self._s4_source.configure(
-            text=f"正在检查临时组装的素材（外观来自 {app_text}，语音来自 {voice_text}）"
-        )
+        if kind == KIND_VOICE:
+            source_text = f"检查对象：语音 {voice_text}（这张卡不做外观）"
+        elif kind == KIND_MODEL3D:
+            model_name = appearance.get("name") or appearance.get("selected") or "—"
+            source_text = f"检查对象：3D 模型 {model_name} + 语音 {voice_text}"
+        else:
+            source_text = (
+                f"检查对象：Live2D 模型 {appearance.get('selected') or '—'} + 语音 {voice_text}"
+            )
+        self._s4_source.configure(text=source_text)
+        preview_text = self._preview_brief(coverage=True)
+        if preview_text:
+            self._s4_model.configure(text="模型概况：" + preview_text)
+            self._s4_model.grid()
+        else:
+            self._s4_model.configure(text="")
+            self._s4_model.grid_remove()
+        self._refresh_binding()
         if self._s4_issues is None:
             return
-        controller = self.controller
         if controller.is_busy:
             self._s4_issues.set_busy("正在组装素材到临时目录…")
             self._s4_note.configure(text="正在准备素材：复制 → 校验，完成后这里会出报告。", fg=theme.TEXT_SUB)
@@ -963,17 +1157,166 @@ class PackWizard(tk.Toplevel):
         if errors:
             self._s4_note.configure(
                 text=(
-                    f"有 {errors} 个错误：必须修复后才能继续。"
+                    f"有 {errors} 个错误要改：必须修复后才能继续。"
                     "可以点「上一步」回第 1 / 2 / 3 步改，改完点「重新检查」。"
                 ),
                 fg=theme.ERROR,
             )
         elif warnings:
             self._s4_note.configure(
-                text=f"有 {warnings} 条警告，不影响导入，可以继续。", fg=theme.WARN
+                text=f"可以打包（有 {warnings} 条提醒，不影响导入）。", fg=theme.WARN
             )
         else:
-            self._s4_note.configure(text="没有发现错误，可以继续。", fg=theme.OK)
+            self._s4_note.configure(text="可以打包。", fg=theme.OK)
+
+    def _preview_brief(self, *, coverage: bool = False) -> str:
+        preview = self.controller.model_preview
+        if not isinstance(preview, dict):
+            return ""
+        brief = _counts_brief(preview.get("counts"))
+        decoded = preview.get("bytesDecoded")
+        if (
+            isinstance(decoded, (int, float))
+            and not isinstance(decoded, bool)
+            and decoded > 0
+        ):
+            extra = "贴图解码后 " + human_bytes(decoded)
+            brief = f"{brief} · {extra}" if brief else extra
+        if coverage:
+            info = preview.get("coverage")
+            if isinstance(info, dict):
+                parts = []
+                key_bones = info.get("keyBones")
+                if isinstance(key_bones, str) and key_bones:
+                    parts.append(f"关键骨 {key_bones}")
+                for key, label in (("blink", "眨眼"), ("mouth", "口型"), ("blush", "脸红")):
+                    value = info.get(key)
+                    if isinstance(value, bool):
+                        parts.append(f"{label} {'可用' if value else '未解析'}")
+                if parts:
+                    extra = "动作覆盖：" + " · ".join(parts)
+                    brief = f"{brief} · {extra}" if brief else extra
+        return brief
+
+    # ---- 第 4 步：Live2D 模型绑定（可选折叠区） ------------------------
+
+    def _binding_status(self) -> str:
+        controller = self.controller
+        candidates = controller.match_candidates()
+        selected = controller.match_selected
+        if selected:
+            candidate = next(
+                (item for item in candidates if item.get("modelId") == selected), None
+            )
+            confidence = CONFIDENCE_LABELS.get((candidate or {}).get("confidence"), "")
+            return f"已匹配 {selected}（{confidence}）" if confidence else f"已匹配 {selected}"
+        if controller.library_pending():
+            return "正在匹配…"
+        if not controller.library_applied:
+            return "没有绑定"
+        if controller.is_busy and not controller.match_ran:
+            return "正在匹配…"
+        if controller.match_ran:
+            if not candidates:
+                return "没有可信匹配"
+            return f"有 {len(candidates)} 个候选，点开选择"
+        return "没有绑定"
+
+    def _refresh_binding(self) -> None:
+        fold = self._s4_fold
+        if fold is None:
+            return
+        controller = self.controller
+        status = self._binding_status()
+        if controller.match_selected:
+            status_fg = theme.ACCENT
+        elif status.startswith("有 "):
+            status_fg = theme.INFO
+        else:
+            status_fg = theme.TEXT_SUB
+        fold.set_status(status, status_fg)
+        summary_label = self._s4_bind_summary
+        listbox = self._s4_bind_list
+        unbind = self._s4_unbind_btn
+        if summary_label is None or listbox is None or unbind is None:
+            return
+
+        candidates = controller.match_candidates()
+        selected = controller.match_selected
+        busy = controller.is_busy or self._packing
+        library = controller.library_applied
+        if controller.library_pending():
+            summary = "正在应用模型库目录…"
+            summary_fg = theme.TEXT_SUB
+        elif not library:
+            summary = "选了 Live2D 模型库目录后会自动匹配；不绑定也能直接打包。"
+            summary_fg = theme.TEXT_SUB
+        elif controller.match_error():
+            summary = controller.match_error()
+            summary_fg = theme.TEXT_SUB
+        elif busy and not candidates:
+            summary = "正在匹配…"
+            summary_fg = theme.TEXT_SUB
+        elif not candidates:
+            summary = "没有可信匹配；不影响打包，继续即可。"
+            summary_fg = theme.TEXT_SUB
+        elif selected:
+            candidate = next(
+                (item for item in candidates if item.get("modelId") == selected), None
+            )
+            confidence = CONFIDENCE_LABELS.get((candidate or {}).get("confidence"), "")
+            prefix = "已选" if controller.match_source == "user" else "已自动选中"
+            text = f"{prefix} {selected}"
+            if confidence:
+                text += f"（{confidence}）"
+            text += "；可以改选，或点「不绑定」取消。"
+            summary = text
+            summary_fg = theme.TEXT_SUB
+        else:
+            summary = f"有 {len(candidates)} 个候选，请在下面选一个（不选也能直接打包）。"
+            if len(candidates) > 5:
+                summary += "列表可用滚轮 / 方向键滚动。"
+            summary_fg = theme.TEXT_SUB
+        summary_label.configure(text=summary, fg=summary_fg)
+
+        try:
+            listbox.configure(state="normal")
+            listbox.delete(0, "end")
+        except tk.TclError:
+            return
+        if candidates:
+            for item in candidates:
+                confidence = CONFIDENCE_LABELS.get(item.get("confidence"), "可信度低")
+                line = (
+                    f"{item.get('modelId')}  ·  分数 {item.get('score')}  ·  "
+                    f"{confidence}  ·  依据：{describe_basis(item.get('basis'))}"
+                )
+                listbox.insert("end", line)
+            listbox.configure(height=min(5, max(1, len(candidates))))
+            listbox.grid()
+            index = next(
+                (
+                    i
+                    for i, item in enumerate(candidates)
+                    if item.get("modelId") == selected
+                ),
+                None,
+            )
+            if index is not None:
+                listbox.selection_set(index)
+                listbox.see(index)
+            else:
+                listbox.selection_clear(0, "end")
+        else:
+            listbox.grid_remove()
+        try:
+            listbox.configure(state="disabled" if busy else "normal")
+        except tk.TclError:
+            pass
+        if selected and not busy:
+            unbind.pack()
+        else:
+            unbind.pack_forget()
 
     def _reset_step5(self) -> None:
         """每次进第 5 步都从「准备就绪」开始，不残留上一轮取消/失败的进度文案。"""
@@ -988,18 +1331,45 @@ class PackWizard(tk.Toplevel):
         self._s5_pct.configure(text="0%")
         self._s5_info.configure(text="准备就绪：点右下角「开始打包」开始。")
         self._s5_cancel_btn.state(["disabled"])
-        appearance = self.controller.appearance or {}
-        voice = self.controller.voice or {}
-        self._s5_summary["src"].configure(text=appearance.get("selected") or "—")
+        self._refresh_step5_summary()
+        self._refresh_output_note()
+
+    def _refresh_step5_summary(self) -> None:
+        controller = self.controller
+        kind = controller.appearance_kind
+        appearance = controller.appearance or {}
+        voice = controller.voice or {}
+        if kind == KIND_VOICE:
+            src_text = "不做外观"
+        elif kind == KIND_MODEL3D:
+            model = appearance.get("name") or appearance.get("selected") or "—"
+            size = appearance.get("size") or 0
+            src_text = f"3D 模型：{model}" + (f"（{human_bytes(size)}）" if size else "")
+        else:
+            src_text = appearance.get("selected") or "—"
+        self._s5_summary["src"].configure(text=src_text)
         self._s5_summary["voice"].configure(
             text=voice.get("selected") or voice.get("root") or "—"
         )
-        card_id = self.controller.id_var.get().strip() or "—"
-        name = self.controller.name_var.get().strip()
+        card_id = controller.id_var.get().strip() or "—"
+        name = controller.name_var.get().strip()
         if name:
             card_id = f"{card_id}（{name}）"
         self._s5_summary["id"].configure(text=card_id)
-        self._refresh_output_note()
+        if "binding" in self._s5_summary:
+            selected = controller.match_selected
+            if selected:
+                candidates = controller.match_candidates()
+                candidate = next(
+                    (item for item in candidates if item.get("modelId") == selected), None
+                )
+                confidence = CONFIDENCE_LABELS.get((candidate or {}).get("confidence"), "")
+                text = selected + (f"（{confidence}）" if confidence else "")
+            elif controller.library_applied:
+                text = "没有绑定"
+            else:
+                text = "不绑定"
+            self._s5_summary["binding"].configure(text=text)
 
     def _refresh_output_note(self) -> None:
         blocking, text, kind = self.controller.output_problem()
@@ -1023,21 +1393,17 @@ class PackWizard(tk.Toplevel):
         """返回 (能否继续, 不能继续的原因, 原因级别)。"""
         controller = self.controller
         if step == 1:
-            appearance = controller.appearance
-            if not appearance or not appearance.get("root"):
-                return (
-                    False,
-                    self._s1_error or "请选择包含 *.model3.json 的外观目录",
-                    "error",
-                )
-            stats = appearance.get("stats") or {}
-            if stats.get("error"):
-                return False, "模型清单无法解析，换一个目录试试", "error"
+            problem = controller.appearance_problem()
+            if problem:
+                return False, problem, "error"
             return True, "", ""
         if step == 2:
             voice = controller.voice
             if not voice:
-                return False, "请选择语音包目录（或让第 1 步的目录带上 vits/）", "error"
+                reason = "请选择语音包目录"
+                if controller.appearance_kind != KIND_VOICE:
+                    reason += "（或让第 1 步的目录带上 vits/）"
+                return False, reason, "error"
             if not voice.get("ok"):
                 missing = "、".join(voice.get("missing") or [])
                 if missing:
@@ -1050,6 +1416,8 @@ class PackWizard(tk.Toplevel):
                 return False, problem, "error"
             return True, "", ""
         if step == 4:
+            if controller.library_pending():
+                return False, "正在应用模型库目录…", "dim"
             if controller.is_busy:
                 return False, "正在组装 / 校验素材…", "dim"
             report = controller.dir_report
@@ -1150,9 +1518,51 @@ class PackWizard(tk.Toplevel):
 
     def _browse_appearance(self) -> None:
         current = self.controller.src_var.get().strip()
+        if current:
+            p = Path(current)
+            initial = str(p if p.is_dir() else p.parent)
+        else:
+            initial = str(Path.home())
         path = filedialog.askdirectory(
             title="选择 Live2D 模型文件夹（里面有 .model3.json）",
-            initialdir=current or str(Path.home()),
+            initialdir=initial,
+            mustexist=True,
+            parent=self,
+        )
+        if path:
+            self._select_appearance(path)
+
+    def _browse_model_file(self) -> None:
+        current = self.controller.src_var.get().strip()
+        if current:
+            p = Path(current)
+            initial = str(p if p.is_dir() else p.parent)
+        else:
+            initial = str(Path.home())
+        path = filedialog.askopenfilename(
+            title="选择 3D 模型文件（.pmx / .gltf / .glb）",
+            initialdir=initial,
+            filetypes=[
+                ("3D 模型", "*.pmx *.gltf *.glb"),
+                ("PMX 模型", "*.pmx"),
+                ("glTF / GLB 模型", "*.gltf *.glb"),
+                ("所有文件", "*.*"),
+            ],
+            parent=self,
+        )
+        if path:
+            self._select_appearance(path)
+
+    def _browse_model_folder(self) -> None:
+        current = self.controller.src_var.get().strip()
+        if current:
+            p = Path(current)
+            initial = str(p if p.is_dir() else p.parent)
+        else:
+            initial = str(Path.home())
+        path = filedialog.askdirectory(
+            title="选择 3D 模型所在文件夹（里面含 .pmx / .gltf）",
+            initialdir=initial,
             mustexist=True,
             parent=self,
         )
@@ -1162,24 +1572,33 @@ class PackWizard(tk.Toplevel):
     def _rescan_appearance(self) -> None:
         path = self.controller.src_var.get().strip()
         if not path:
-            self._browse_appearance()
+            if self.controller.appearance_kind == KIND_MODEL3D:
+                self._browse_model_file()
+            else:
+                self._browse_appearance()
             return
         self._select_appearance(path)
 
-    def _select_appearance(self, folder: str) -> str:
-        candidates = self.controller.look_appearance(folder)
+    def _select_appearance(self, path: str) -> str:
+        controller = self.controller
+        kind = controller.appearance_kind
+        if kind == KIND_VOICE:
+            return "ignored"
+        if kind == KIND_MODEL3D:
+            status, _message = controller.select_model3d_path(path)
+            self._refresh_step1()
+            self._apply_footer()
+            return status
+        candidates = controller.look_appearance(path)
         if not candidates:
-            self._s1_error = (
-                f"在「{folder}」及其上下各一层都没有找到 *.model3.json"
+            controller.fail_appearance(
+                path, f"在「{path}」及其上下各一层都没有找到 *.model3.json"
             )
-            self.controller.src_var.set(os.path.normpath(folder))
-            self.controller.clear_appearance()
             self._refresh_step1()
             self._apply_footer()
             return "not_found"
         if len(candidates) == 1:
-            self._s1_error = ""
-            self.controller.apply_appearance(candidates[0])
+            controller.apply_appearance(candidates[0])
             self._refresh_step1()
             self._apply_footer()
             return "applied"
@@ -1196,9 +1615,84 @@ class PackWizard(tk.Toplevel):
 
     def _on_model_picked(self, candidate: dict) -> None:
         self._chooser = None
-        self._s1_error = ""
         self.controller.apply_appearance(candidate)
         self._refresh_step1()
+        self._apply_footer()
+
+    # ---- 第 4 步：Live2D 模型库 / 绑定 ---------------------------------
+
+    def _browse_library(self) -> None:
+        current = self.controller.library_var.get().strip()
+        initial = current if current and os.path.isdir(current) else str(Path.home())
+        path = filedialog.askdirectory(
+            title="选择 Live2D 模型库目录（里面是各个模型文件夹）",
+            initialdir=initial,
+            mustexist=True,
+            parent=self,
+        )
+        if path:
+            self._select_library(path)
+
+    def _select_library(self, path: str) -> None:
+        value = str(path or "").strip()
+        new_value = os.path.normpath(value) if value else ""
+        controller = self.controller
+        if new_value == controller.library_applied:
+            if controller.library_applied and not controller.is_busy:
+                controller.revalidate()
+        else:
+            controller.set_library(new_value)
+            if self._step == 4 and not controller.is_busy:
+                controller.revalidate()
+        if self._s4_fold is not None:
+            self._s4_fold.set_open(True)
+        self._refresh_step4()
+        self._apply_footer()
+
+    def _rescan_library(self) -> None:
+        path = self.controller.library_var.get().strip()
+        if not path:
+            self._browse_library()
+            return
+        self._select_library(path)
+
+    def _on_library_focus_out(self, _event=None) -> None:
+        value = self.controller.library_var.get().strip()
+        normalized = os.path.normpath(value) if value else ""
+        if normalized != self.controller.library_applied:
+            self._select_library(value)
+
+    def _on_binding_pick(self, _event=None) -> None:
+        if self._s4_bind_list is None:
+            return
+        if self.controller.is_busy or self._packing:
+            return
+        selection = self._s4_bind_list.curselection()
+        if not selection:
+            return
+        index = int(selection[0])
+        candidates = self.controller.match_candidates()
+        if not (0 <= index < len(candidates)):
+            return
+        model_id = str(candidates[index].get("modelId") or "")
+        if not model_id:
+            return
+        if (
+            model_id == self.controller.match_selected
+            and self.controller.match_choice == model_id
+        ):
+            return
+        self.controller.select_live2d_model(model_id)
+        self._refresh_step4()
+        self._apply_footer()
+
+    def _clear_binding(self) -> None:
+        if self.controller.is_busy or self._packing:
+            return
+        if not self.controller.match_selected and self.controller.match_choice == "":
+            return
+        self.controller.select_live2d_model("")
+        self._refresh_step4()
         self._apply_footer()
 
     def _browse_voice(self) -> None:
@@ -1287,6 +1781,7 @@ class PackWizard(tk.Toplevel):
         if 4 in self._step_frames:
             self._refresh_step4()
         if 5 in self._step_frames:
+            self._refresh_step5_summary()
             self._refresh_output_note()
         self._apply_footer()
 
@@ -1473,7 +1968,7 @@ class PackWizard(tk.Toplevel):
         frame = tk.Frame(self._content, bg=theme.PANEL)
         frame.grid(row=0, column=0, sticky="nsew")
         frame.grid_columnconfigure(0, weight=1)
-        frame.grid_rowconfigure(5, weight=1)
+        frame.grid_rowconfigure(4, weight=1)
 
         head = tk.Frame(frame, bg=theme.PANEL)
         head.grid(row=0, column=0, sticky="ew")
@@ -1501,6 +1996,9 @@ class PackWizard(tk.Toplevel):
         lines.append(("文件大小", human_bytes(bytes_value)))
         entries = (result or {}).get("entries")
         lines.append(("条目数", f"{entries} 个" if entries else "—"))
+        bindings_path = getattr(self.controller, "bindings_path", "") or ""
+        if bindings_path:
+            lines.append(("Live2D 绑定", bindings_path))
         for index, (caption, value) in enumerate(lines):
             tk.Label(
                 detail, text=caption, bg=theme.PANEL_2, fg=theme.TEXT_DIM,
@@ -1517,35 +2015,63 @@ class PackWizard(tk.Toplevel):
             )
         tk.Frame(detail, bg=theme.PANEL_2, height=theme.px(6)).grid(row=len(lines), column=0)
 
-        tips = tk.Frame(frame, bg=theme.PANEL_2)
-        tips.grid(row=3, column=0, sticky="ew", pady=(theme.px(10), 0))
-        tips.grid_columnconfigure(0, weight=1)
-        tk.Label(
-            tips,
-            text=(
-                "接下来\n"
-                "· 关掉向导后，主窗口「体检」页已经同步为这张卡，可以直接看导入结论。\n"
-                "· 源素材目录没有被改动；向导用的临时组装目录已经清理。"
-            ),
-            bg=theme.PANEL_2, fg=theme.TEXT_SUB, font=theme.SMALL,
-            anchor="w", justify="left", wraplength=theme.px(620),
-        ).grid(row=0, column=0, sticky="ew", padx=theme.px(14), pady=theme.px(10))
-
-        if issues:
-            preview = issues[:3]
-            text_lines = []
-            for item in preview:
-                emark = theme.LEVEL_MARK.get(str(item.get("level")), "ⓘ")
-                text_lines.append(f"{emark} {item.get('code') or '?'}  {item.get('message') or ''}")
-            if len(issues) > len(preview):
-                text_lines.append(f"…还有 {len(issues) - len(preview)} 条，详见主窗口「校验结果」。")
+        # 详情默认收起：模型概况 / 贴图 / 动作覆盖 / 绑定写入结果 / 校验预览都收在这里
+        fold = widgets.Fold(
+            frame, title="详情", surface=theme.PANEL, body_surface=theme.PANEL_2
+        )
+        self._result_fold = fold
+        fold.grid(row=3, column=0, sticky="ew", pady=(theme.px(10), 0))
+        body = fold.body
+        body.grid_columnconfigure(0, weight=1)
+        detail_row = 0
+        report_json = (result or {}).get("report_json")
+        summary_lines = self._report_summary_lines(report_json)
+        if summary_lines:
             tk.Label(
-                frame, text="\n".join(text_lines), bg=theme.PANEL, fg=theme.TEXT_SUB,
-                font=theme.SMALL, anchor="w", justify="left", wraplength=theme.px(640),
-            ).grid(row=4, column=0, sticky="new", pady=(theme.px(10), 0))
+                body, text="\n".join(summary_lines), bg=theme.PANEL_2, fg=theme.TEXT_SUB,
+                font=theme.SMALL, anchor="w", justify="left", wraplength=theme.px(620),
+            ).grid(
+                row=detail_row, column=0, sticky="ew",
+                padx=theme.px(14), pady=(theme.px(10), 0),
+            )
+            detail_row += 1
+        bindings_error = getattr(self.controller, "bindings_error", "") or ""
+        if bindings_error:
+            tk.Label(
+                body, text="⚠ " + bindings_error, bg=theme.PANEL_2, fg=theme.WARN,
+                font=theme.SMALL, anchor="w", justify="left", wraplength=theme.px(620),
+            ).grid(
+                row=detail_row, column=0, sticky="ew",
+                padx=theme.px(14), pady=(theme.px(8), 0),
+            )
+            detail_row += 1
+        if issues:
+            infos = [item for item in issues if str(item.get("level")) == "info"]
+            tk.Label(
+                body,
+                text=(
+                    f"校验：错误 {len(errors)} / 警告 {len(warnings)} / 提示 {len(infos)}"
+                    "（完整列表见主窗口「体检」页）"
+                ),
+                bg=theme.PANEL_2, fg=theme.TEXT_SUB, font=theme.SMALL,
+                anchor="w", justify="left", wraplength=theme.px(620),
+            ).grid(
+                row=detail_row, column=0, sticky="ew",
+                padx=theme.px(14), pady=(theme.px(8), 0),
+            )
+            detail_row += 1
+        tk.Label(
+            body,
+            text="源素材目录没有被改动；临时组装目录已清理，主窗口「体检」页已同步为这张卡。",
+            bg=theme.PANEL_2, fg=theme.TEXT_DIM, font=theme.SMALL,
+            anchor="w", justify="left", wraplength=theme.px(620),
+        ).grid(
+            row=detail_row, column=0, sticky="ew",
+            padx=theme.px(14), pady=(theme.px(8), theme.px(10)),
+        )
 
         actions = tk.Frame(frame, bg=theme.PANEL)
-        actions.grid(row=6, column=0, sticky="ew", pady=(theme.px(14), 0))
+        actions.grid(row=5, column=0, sticky="ew", pady=(theme.px(14), 0))
         widgets.PrimaryButton(
             actions, text="打开所在文件夹", command=lambda: self._open_folder(out_path),
             height=38, padx=18,
@@ -1553,6 +2079,58 @@ class PackWizard(tk.Toplevel):
         widgets.GhostButton(
             actions, text="完成", command=self._finish, height=38, padx=22
         ).pack(side="right")
+
+    @staticmethod
+    def _report_summary_lines(report_json) -> list[str]:
+        """把 report.json 的模型概况翻成中文行（counts / 贴图 / 动作覆盖）。"""
+        if not isinstance(report_json, dict):
+            return []
+        lines: list[str] = []
+        counts = report_json.get("counts") if isinstance(report_json.get("counts"), dict) else {}
+        brief = _counts_brief(counts)
+        if brief:
+            lines.append("模型概况：" + brief)
+        textures = (
+            report_json.get("textures") if isinstance(report_json.get("textures"), dict) else {}
+        )
+        parts: list[str] = []
+        decoded = textures.get("bytesDecoded")
+        if isinstance(decoded, (int, float)) and not isinstance(decoded, bool):
+            parts.append("贴图解码后 " + human_bytes(decoded))
+        used = textures.get("used")
+        if isinstance(used, int) and not isinstance(used, bool):
+            parts.append(f"使用 {used} 张")
+        missing = textures.get("missing")
+        if isinstance(missing, list) and missing:
+            parts.append(f"缺失 {len(missing)} 张")
+        oversize = textures.get("oversize")
+        if isinstance(oversize, list) and oversize:
+            parts.append(f"超尺寸 {len(oversize)} 张")
+        if parts:
+            lines.append("贴图：" + " · ".join(parts))
+        coverage = (
+            report_json.get("coverage") if isinstance(report_json.get("coverage"), dict) else {}
+        )
+        cover_parts: list[str] = []
+        key_bones = coverage.get("keyBones")
+        if isinstance(key_bones, str) and key_bones:
+            cover_parts.append(f"关键骨 {key_bones}")
+        for key, label in (("blink", "眨眼"), ("mouth", "口型"), ("blush", "脸红")):
+            value = coverage.get(key)
+            if isinstance(value, bool):
+                cover_parts.append(f"{label} {'可用' if value else '未解析'}")
+        if cover_parts:
+            lines.append("动作覆盖：" + " · ".join(cover_parts))
+        report_warnings = report_json.get("warnings")
+        report_errors = report_json.get("errors")
+        analysis_parts: list[str] = []
+        if isinstance(report_warnings, list) and report_warnings:
+            analysis_parts.append(f"提醒 {len(report_warnings)} 条")
+        if isinstance(report_errors, list) and report_errors:
+            analysis_parts.append(f"错误 {len(report_errors)} 条")
+        if analysis_parts:
+            lines.append("模型分析：" + " · ".join(analysis_parts))
+        return lines
 
     def _open_folder(self, out_path: str) -> None:
         if out_path:
@@ -1784,6 +2362,35 @@ class PackWizard(tk.Toplevel):
         if chooser is not None:
             chooser.close()
             self._chooser = None
+
+    def smoke_select_library(self, folder: str) -> str:
+        """驱动脚本用：等价于在第 4 步选了模型库目录并触发匹配。"""
+        self._select_library(folder)
+        try:
+            self.update_idletasks()
+        except tk.TclError:
+            pass
+        return self.controller.match_selected
+
+    def smoke_open_binding(self) -> str:
+        """驱动脚本用：展开「可选：绑定 Live2D 模型」并返回一行状态。"""
+        if self._s4_fold is not None:
+            self._s4_fold.set_open(True)
+        self._refresh_binding()
+        try:
+            self.update_idletasks()
+        except tk.TclError:
+            pass
+        return self._binding_status()
+
+    def smoke_open_result_details(self) -> None:
+        """驱动脚本用：展开结果页的「详情」折叠区。"""
+        if self._result_fold is not None:
+            self._result_fold.set_open(True)
+        try:
+            self.update_idletasks()
+        except tk.TclError:
+            pass
 
 
 class ModelChooser(tk.Toplevel):

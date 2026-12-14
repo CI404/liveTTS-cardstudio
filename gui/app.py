@@ -26,6 +26,7 @@ for _stream in ("stdout", "stderr"):
 
 import argparse
 import ctypes
+import json
 import os
 import shutil
 import tempfile
@@ -54,7 +55,7 @@ from gui.screenshot import capture_window_png  # noqa: E402
 from gui.widgets import GhostButton, Pill, SegmentedTabs  # noqa: E402
 
 APP_TITLE = "CardStudio — 角色卡打包工具"
-VERSION = "2.0"
+VERSION = "2.1"
 
 
 # ---------------------------------------------------------------------------
@@ -125,6 +126,10 @@ class CardStudioApp(tk.Tk):
         self._smoke_screenshot = ""
         self._smoke_do_pack = False
         self._smoke_cancel = False
+        self._smoke_v3 = False
+        self._smoke_v3_skipped = False
+        self._smoke_match_packing = False
+        self._smoke_match_done = False
         self._smoke_temp_dirs: list[str] = []
         self._smoke_deadline = 0.0
 
@@ -496,30 +501,45 @@ class CardStudioApp(tk.Tk):
     def smoke_ok(self) -> bool:
         return bool(self._smoke_ok)
 
-    def start_smoke(self, *, screenshot: str = "", do_pack: bool = False, cancel: bool = False) -> None:
+    def start_smoke(
+        self,
+        *,
+        screenshot: str = "",
+        do_pack: bool = False,
+        cancel: bool = False,
+        v3: bool = False,
+    ) -> None:
         """无人值守冒烟：填数据 → 打开向导 → 自动走完 → 截图 → 退出。
 
         时序全部用 after 串起来，不 sleep，能真实验证线程/队列/UI 刷新路径。
         向导是模态二级窗口，所以每一步都要显式 ``update()`` 才能截到子窗口。
         """
         self.smoke = True
-        self._smoke_do_pack = bool(do_pack)
+        self._smoke_v3 = bool(v3)
+        self._smoke_do_pack = bool(do_pack or v3)
         self._smoke_cancel = bool(cancel)
+        self._smoke_v3_skipped = False
+        self._smoke_match_packing = False
+        self._smoke_match_done = False
         stem = "cardstudio-smoke"
         if self._smoke_cancel:
             stem += "-cancel"
+        elif self._smoke_v3:
+            stem += "-v3"
         elif do_pack:
             stem += "-pack"
         self._smoke_screenshot = screenshot or str(_HERE / "_smoke" / f"{stem}.png")
         self._smoke_ok = True
         self._smoke_errors: list[str] = []
-        self._smoke_deadline = time.monotonic() + 25.0
+        self._smoke_deadline = time.monotonic() + (40.0 if self._smoke_v3 else 25.0)
         self._smoke_reported = False
         self._smoke_started = False
         self._smoke_watchdog_after = None
         self._smoke_aborted = False
         # 看门狗：卡死要自己暴露，而不是挂在那里等超时杀进程。
-        self._smoke_watchdog_after = self.after(20000, self._smoke_watchdog)
+        self._smoke_watchdog_after = self.after(
+            30000 if self._smoke_v3 else 20000, self._smoke_watchdog
+        )
         # 启动截图必须先于"填数据"完成：首帧布局在慢机器上要 ~0.5s，
         # 所以给 _smoke_fill 留足间隔（只改节奏，不改任何输出文本）。
         self.after(150, self._smoke_initial_shot)
@@ -635,6 +655,55 @@ class CardStudioApp(tk.Tk):
                 folder = self._smoke_folder()
             workdir = _HERE / "_smoke"
             workdir.mkdir(parents=True, exist_ok=True)
+
+            if self._smoke_v3:
+                pmx = Path(r"F:\MMD\模型\人物\可露凯Q版\Clukay.pmx")
+                if not pmx.is_file():
+                    print(
+                        f"[smoke] 跳过 v3 场景：未找到 {pmx}"
+                        "（缺少 F:\\MMD 素材，不判失败）"
+                    )
+                    self._smoke_v3 = False
+                    self._smoke_v3_skipped = True
+                else:
+                    base = Path(folder)
+                    voice_dir = (
+                        str(base / "vits") if (base / "vits").is_dir() else None
+                    )
+                    out_path = workdir / "smoke-v3-out.lcard"
+                    self.pack_tab.apply_smoke_data(
+                        kind="model3d",
+                        model3d=str(pmx),
+                        voice_dir=voice_dir,
+                        out_path=str(out_path),
+                        card_id="clukay",
+                        name="Clukay Q版",
+                        subtitle="少女前线 · Q版 · MMD PMX 3D",
+                        author="CardStudio",
+                        view="bust",
+                    )
+                    lcard = Path(self.samples_dir) / "minimal.lcard"
+                    if lcard.is_file():
+                        self.inspect_tab.load_path(str(lcard))
+                    self.update_idletasks()
+                    print(
+                        "[smoke] 窗口已建立："
+                        f"backend={'MOCK' if self.is_mock else 'core.api'}，"
+                        f"标题={self.title()!r}，"
+                        f"窗口={self.winfo_width()}x{self.winfo_height()}，"
+                        f"DPI 缩放={theme.SCALE:.2f}，字体={theme.FAMILY}"
+                    )
+                    print(
+                        f"[smoke] 已填数据：素材文件夹={pmx}，ID=clukay，名字=Clukay Q版，"
+                        f"输出={out_path}"
+                    )
+                    print(
+                        "[smoke] 向导素材：外观=3D 模型 "
+                        f"{pmx}，语音={voice_dir or '（无）'}"
+                    )
+                    self._smoke_open_wizard_and_log()
+                    return
+
             out_path = workdir / "smoke-out.lcard"
             if self._smoke_cancel:
                 # 上一次打包残留会干扰"取消后是否留下半成品"的判断，先清掉。
@@ -673,32 +742,35 @@ class CardStudioApp(tk.Tk):
                 "[smoke] 向导素材：外观="
                 f"{folder}，语音={voice_dir or '（第 1 步目录自带 vits/）'}"
             )
-            # 打开二级向导：第 1 步已经预填好，直接显示识别结果。
-            self.pack_tab.open_wizard()
-            wizard = self.pack_tab.wizard
-            if wizard is None:
-                self._smoke_fail("打包向导没有打开")
-                return
-            print(
-                "[smoke] 向导已打开："
-                f"第 {wizard.step} / 5 步，标题={wizard.title()!r}"
-            )
-            try:
-                wizard.update_idletasks()
-                gx, gy = wizard.winfo_x(), wizard.winfo_y()
-                gw, gh = wizard.winfo_width(), wizard.winfo_height()
-                sw, sh = wizard.winfo_screenwidth(), wizard.winfo_screenheight()
-                inside = gx >= 0 and gy >= 0 and gx + gw <= sw and gy + gh <= sh
-            except tk.TclError:
-                gx = gy = gw = gh = sw = sh = 0
-                inside = False
-            print(
-                f"[smoke] 向导几何：pos=({gx},{gy}) size={gw}x{gh}，"
-                f"屏幕={sw}x{sh}，在屏内={inside}"
-            )
+            self._smoke_open_wizard_and_log()
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
             self._smoke_fail(f"填充数据异常：{exc!r}")
+
+    def _smoke_open_wizard_and_log(self) -> None:
+        """打开二级向导：第 1 步已经预填好，直接显示识别结果。"""
+        self.pack_tab.open_wizard()
+        wizard = self.pack_tab.wizard
+        if wizard is None:
+            self._smoke_fail("打包向导没有打开")
+            return
+        print(
+            "[smoke] 向导已打开："
+            f"第 {wizard.step} / 5 步，标题={wizard.title()!r}"
+        )
+        try:
+            wizard.update_idletasks()
+            gx, gy = wizard.winfo_x(), wizard.winfo_y()
+            gw, gh = wizard.winfo_width(), wizard.winfo_height()
+            sw, sh = wizard.winfo_screenwidth(), wizard.winfo_screenheight()
+            inside = gx >= 0 and gy >= 0 and gx + gw <= sw and gy + gh <= sh
+        except tk.TclError:
+            gx = gy = gw = gh = sw = sh = 0
+            inside = False
+        print(
+            f"[smoke] 向导几何：pos=({gx},{gy}) size={gw}x{gh}，"
+            f"屏幕={sw}x{sh}，在屏内={inside}"
+        )
 
     def _smoke_counts_text(self, view) -> str:
         counts = view.counts()
@@ -952,7 +1024,7 @@ class CardStudioApp(tk.Tk):
             dialog = getattr(self, "_guide_dialog", None)
             if dialog is None:
                 self._smoke_fail("帮助对话框没有创建")
-                self.after(120, self._smoke_finish)
+                self.after(120, self._smoke_after_guide)
                 return
             dialog.update_idletasks()
             dialog.update()
@@ -968,7 +1040,192 @@ class CardStudioApp(tk.Tk):
             dialog.destroy()
         except Exception as exc:  # noqa: BLE001
             self._smoke_fail(f"帮助对话框异常：{exc!r}")
-        self.after(120, self._smoke_finish)
+        self.after(120, self._smoke_after_guide)
+
+    def _smoke_after_guide(self) -> None:
+        """v3 场景：常规流程走完后，再跑一段 Live2D 模型匹配冒烟。"""
+        if self._smoke_v3 and not self._smoke_match_done:
+            self.after(120, self._smoke_v3_match_start)
+        else:
+            self.after(120, self._smoke_finish)
+
+    def _smoke_v3_match_start(self) -> None:
+        """v3 匹配场景：用 E:\\liveTTS\\_cards 作模型库，卡 id hk416 应命中 hk416_src。"""
+        library = Path(r"E:\liveTTS\_cards")
+        live2d_dir = library / "hk416_src" / "live2d"
+        if not library.is_dir() or not live2d_dir.is_dir():
+            print(
+                f"[smoke] 跳过 v3 匹配场景：未找到模型库 {library} 或 hk416_src\\live2d"
+            )
+            self._smoke_match_done = True
+            self.after(0, self._smoke_finish)
+            return
+        base = Path(self._smoke_folder())
+        voice_dir = str(base / "vits") if (base / "vits").is_dir() else None
+        out_path = _HERE / "_smoke" / "smoke-v3-match-out.lcard"
+        try:
+            out_path.unlink()
+        except FileNotFoundError:
+            pass
+        self.pack_tab.apply_smoke_data(
+            kind="live2d",
+            folder=str(live2d_dir),
+            library_dir=str(library),
+            voice_dir=voice_dir,
+            out_path=str(out_path),
+            card_id="hk416",
+            name="HK416",
+            subtitle="v3 匹配冒烟",
+            author="CardStudio",
+            view="bust",
+        )
+        print(
+            f"[smoke] v3 匹配场景：卡 id=hk416，模型库={library}，"
+            f"外观={live2d_dir}"
+        )
+        self.pack_tab.open_wizard()
+        wizard = self.pack_tab.wizard
+        if wizard is None:
+            self._smoke_fail("v3 匹配场景：打包向导没有打开")
+            self._smoke_match_done = True
+            self.after(0, self._smoke_finish)
+            return
+        self.after(120, self._smoke_v3_match_drive)
+
+    def _smoke_v3_match_drive(self) -> None:
+        if self._smoke_aborted:
+            return
+        wizard = self.pack_tab.wizard
+        if wizard is None:
+            self._smoke_fail("v3 匹配场景：打包向导没有打开")
+            self._smoke_match_done = True
+            self._smoke_finish()
+            return
+        if self.pack_tab.is_busy:
+            if time.monotonic() < self._smoke_deadline:
+                self.after(120, self._smoke_v3_match_drive)
+                return
+            self._smoke_fail("v3 匹配场景：等待素材校验 / 匹配完成超时")
+            self._smoke_match_done = True
+            self._smoke_finish()
+            return
+        step = wizard.step
+        if step in (1, 2, 3):
+            ok, reason = wizard.smoke_try_next()
+            if not ok:
+                self._smoke_fail(f"v3 匹配场景：向导第 {step} 步不能继续：{reason}")
+                self._smoke_match_done = True
+                self._smoke_finish()
+                return
+            self.after(80, self._smoke_v3_match_drive)
+            return
+        if step == 4:
+            candidates = self.pack_tab.match_candidates()
+            ids = [str(item.get("modelId") or "") for item in candidates]
+            selected = self.pack_tab.match_selected
+            status = wizard.smoke_open_binding()
+            lines = ", ".join(
+                f"{item.get('modelId')} score={item.get('score')} "
+                f"confidence={item.get('confidence')} "
+                f"basis={','.join(item.get('basis') or [])}"
+                for item in candidates
+            )
+            print("[smoke] v3 匹配候选：" + (lines or "（无）"))
+            print(f"[smoke] v3 匹配选中：{selected or '（无）'}；绑定状态={status}")
+            self._smoke_wizard_shot("binding")
+            if "hk416_src" not in ids:
+                self._smoke_fail("v3 匹配场景：卡 id hk416 没有命中 hk416_src")
+            if selected != "hk416_src":
+                self._smoke_fail("v3 匹配场景：没有选中 hk416_src")
+            ok, reason = wizard.smoke_try_next()
+            if not ok:
+                self._smoke_fail("v3 匹配场景：向导第 4 步不能继续：" + reason)
+                self._smoke_match_done = True
+                self._smoke_finish()
+                return
+            self.after(80, self._smoke_v3_match_drive)
+            return
+        if step == 5:
+            if not self._smoke_match_packing:
+                self._smoke_match_packing = True
+                print("[smoke] v3 匹配场景：开始打包（验证 bindings.json 写入）…")
+                ok, reason = wizard.smoke_try_next()
+                if not ok:
+                    self._smoke_fail("v3 匹配场景：不能开始打包：" + reason)
+                    self._smoke_match_done = True
+                    self._smoke_finish()
+                    return
+                self.after(200, self._smoke_v3_match_wait)
+                return
+            self.after(120, self._smoke_v3_match_drive)
+            return
+        self.after(120, self._smoke_v3_match_drive)
+
+    def _smoke_v3_match_wait(self) -> None:
+        if self._smoke_aborted:
+            return
+        wizard = self.pack_tab.wizard
+        if self.pack_tab.is_busy or (wizard is not None and not wizard.result_shown):
+            if time.monotonic() < self._smoke_deadline:
+                self.after(120, self._smoke_v3_match_wait)
+                return
+            self._smoke_fail("v3 匹配场景：等待打包完成超时")
+            self._smoke_match_done = True
+            self._smoke_finish()
+            return
+        result = self.pack_tab._pack_result or {}
+        artifact = self.pack_tab._artifact_report
+        if not isinstance(result, dict) or not result.get("ok"):
+            self._smoke_fail("v3 匹配场景：打包没有成功完成")
+        else:
+            print(
+                "[smoke] v3 匹配场景打包："
+                f"out={result.get('out_path')}，bytes={result.get('bytes')}，"
+                f"entries={result.get('entries')}"
+            )
+        bindings_error = self.pack_tab.bindings_error
+        out_path = str(result.get("out_path") or self.pack_tab.out_var.get().strip())
+        bindings_file = Path(out_path).parent / "bindings.json"
+        if bindings_error:
+            self._smoke_fail("v3 匹配场景：写 bindings.json 失败：" + bindings_error)
+        elif not bindings_file.is_file():
+            self._smoke_fail("v3 匹配场景：产物同目录没有生成 bindings.json")
+        else:
+            entry = {}
+            try:
+                doc = json.loads(bindings_file.read_text(encoding="utf-8-sig"))
+                entry = (doc.get("bindings") or {}).get("hk416") or {}
+            except Exception as exc:  # noqa: BLE001
+                self._smoke_fail(f"v3 匹配场景：bindings.json 无法解析：{exc!r}")
+            print(
+                f"[smoke] v3 绑定：{bindings_file}（hk416 → "
+                f"{entry.get('modelId')}，confidence={entry.get('confidence')}，"
+                f"source={entry.get('source')}）"
+            )
+            if entry.get("modelId") != "hk416_src":
+                self._smoke_fail("v3 匹配场景：bindings.json 没有绑定 hk416_src")
+            expected = self.pack_tab.bindings_path
+            if expected and os.path.normcase(expected) != os.path.normcase(str(bindings_file)):
+                self._smoke_fail("v3 匹配场景：结果页记录的绑定文件路径不对")
+        if isinstance(artifact, dict):
+            print(
+                "[smoke] v3 匹配场景产物复校："
+                + self._smoke_counts_text(self.pack_tab.issues)
+            )
+        if wizard is not None:
+            print(
+                "[smoke] v3 匹配场景结果页："
+                + ("已显示" if wizard.result_shown else "未显示")
+            )
+            try:
+                wizard.smoke_open_result_details()
+                wizard.update_idletasks()
+            except tk.TclError:
+                pass
+            self._smoke_wizard_shot("match-result")
+            self._smoke_close_wizard()
+        self._smoke_match_done = True
+        self.after(150, self._smoke_finish)
 
     def _smoke_wait_pack(self) -> None:
         if self._smoke_aborted:
@@ -1001,6 +1258,34 @@ class CardStudioApp(tk.Tk):
                 f"out={result.get('out_path')}，bytes={result.get('bytes')}，"
                 f"entries={result.get('entries')}"
             )
+            if self._smoke_v3:
+                version = result.get("manifest_version")
+                report_json = result.get("report_json")
+                has_report = isinstance(report_json, dict)
+                print(
+                    f"[smoke] v3 产物：manifest_version={version}，"
+                    f"report.json={'有' if has_report else '无'}"
+                )
+                if version != 3:
+                    self._smoke_fail("v3 场景没有产出 v3 卡（manifest_version != 3）")
+                if not has_report:
+                    self._smoke_fail("v3 卡没有 report_json")
+                else:
+                    counts = report_json.get("counts") or {}
+                    textures = report_json.get("textures") or {}
+                    coverage = report_json.get("coverage") or {}
+                    print(
+                        "[smoke] v3 模型概况："
+                        f"顶点={counts.get('vertices')}，三角面={counts.get('triangles')}，"
+                        f"材质={counts.get('materials')}，骨骼={counts.get('bones')}，"
+                        f"表情={counts.get('morphs')}"
+                    )
+                    print(
+                        "[smoke] v3 报告摘要："
+                        f"bytesDecoded={textures.get('bytesDecoded')}，"
+                        f"coverage.keyBones={coverage.get('keyBones')}，"
+                        f"blink={coverage.get('blink')}，mouth={coverage.get('mouth')}"
+                    )
         if not isinstance(artifact, dict):
             self._smoke_fail("打包后没有拿到产物复校报告")
         else:
@@ -1013,6 +1298,13 @@ class CardStudioApp(tk.Tk):
                 + ("已显示（✓ 打包成功）" if wizard.result_shown else "未显示")
             )
             self._smoke_wizard_shot("wizard-result")
+            if self._smoke_v3:
+                try:
+                    wizard.smoke_open_result_details()
+                    wizard.update_idletasks()
+                except tk.TclError:
+                    pass
+                self._smoke_wizard_shot("wizard-result-details")
             self._smoke_close_wizard()
         self.after(150, self._smoke_after_close)
 
@@ -1148,6 +1440,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="冒烟时走一次「打包中途取消」流程（隐含 --smoke --smoke-pack，建议配 --scenario clean）",
     )
     parser.add_argument(
+        "--smoke-v3",
+        action="store_true",
+        help=(
+            "冒烟时走 v3 场景：3D 模型（Clukay.pmx）检查 + 打包，并用 "
+            "E:\\liveTTS\\_cards 验证 Live2D 匹配（素材缺失时跳过，不判失败）"
+        ),
+    )
+    parser.add_argument(
         "--scenario",
         choices=("demo", "clean"),
         default="",
@@ -1171,7 +1471,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     # 冒烟默认强制 MOCK：结果确定、不依赖 core-engine 的进度；
     # 要测真数据时加 --smoke --real。
-    smoke_requested = bool(args.smoke or args.smoke_pack or args.smoke_cancel)
+    smoke_requested = bool(
+        args.smoke or args.smoke_pack or args.smoke_cancel or args.smoke_v3
+    )
     force_mock = smoke_requested and not args.real
     try:
         backend, is_mock, note = load_backend(
@@ -1184,7 +1486,7 @@ def main(argv: list[str] | None = None) -> int:
     if is_mock:
         # 打包类冒烟必须用 clean 情景（demo 情景故意带 1 个错误，按钮会被禁用）。
         scenario = args.scenario
-        if not scenario and (args.smoke_pack or args.smoke_cancel):
+        if not scenario and (args.smoke_pack or args.smoke_cancel or args.smoke_v3):
             scenario = "clean"
         if scenario:
             setter = getattr(backend, "set_scenario", None)
@@ -1205,8 +1507,9 @@ def main(argv: list[str] | None = None) -> int:
     if smoke_requested:
         app.start_smoke(
             screenshot=args.screenshot,
-            do_pack=args.smoke_pack or args.smoke_cancel,
+            do_pack=args.smoke_pack or args.smoke_cancel or args.smoke_v3,
             cancel=args.smoke_cancel,
+            v3=args.smoke_v3,
         )
     try:
         app.mainloop()
