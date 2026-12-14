@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""校验规则（SPEC §6.1 / §6.2 / §6.3 的 96 条 + 卡 v3 追加的 9 条），每条一个函数。
+"""校验规则（SPEC §6.1 / §6.2 / §6.3 的 96 条 + 卡 v3 追加的 9 条 + 语言 4 条），每条一个函数。
 
 （CardStudio 2.0 追加 9 条卡 v3 规则 E8001–E8006 / W8001–W8002 / I8001，见文件末尾
-「卡 v3」一节；旧 96 条规则对 v1/v2 卡的行为保持不变。）
+「卡 v3」一节；CardStudio 2.2 追加 4 条角色语言规则 E8101 / E8103 / E8104 / W8102，
+只对 v3 卡生效；旧 96 条规则对 v1/v2 卡的行为保持不变。）
 
 约定（SPEC §6.0 + 评审补充通则）：
 
@@ -23,6 +24,7 @@ import struct
 from dataclasses import dataclass, field
 
 from . import constants
+from . import language as language_mod
 from .errors import issue
 
 __all__ = [
@@ -2047,6 +2049,162 @@ def check_I8001(ctx):
 
 
 # ---------------------------------------------------------------------------
+# 十二点五、角色语言校验（CardStudio 2.2；CARDSTUDIO_REQUEST_v2.2 §1）
+#
+# 只对 v3 卡生效（v1/v2 旧卡保持既有行为，不新增语言类问题）。
+# 没有 voice（contents.voice 不存在或 voice.dir 为空）的 v3 卡不判语言、不报。
+# 语言判定口径见 core/language.py（打包器与主程序共用）。
+# ---------------------------------------------------------------------------
+
+
+def _persona_text_for_language(ctx):
+    """persona.txt 的文本；读不到/路径不可用返回 ``""``（→ other）。"""
+    persona = _persona(ctx)
+    if not isinstance(persona, str) or not persona or _declared_path_unusable(persona):
+        return ""
+    if ctx.source is None:
+        return ""
+    actual = _entry_actual(ctx, persona)
+    if actual and ctx.source.has_file(actual):
+        return _read_text(ctx, actual) or ""
+    return ""
+
+
+def _lines_text_for_language(ctx):
+    """剧情库 lines.json 各条 ``text`` 拼接（与运行时读同一份：优先 vits/lines.json）。"""
+    items, error, _path = _lines_cached(ctx)
+    if items is None or error:
+        return ""
+    parts = []
+    for item in items:
+        if isinstance(item, dict) and isinstance(item.get("text"), str):
+            parts.append(item["text"])
+    return "\n".join(parts)
+
+
+def _language_cached(ctx):
+    """一次校验共享的语言判定（带缓存，不抛异常）。"""
+    key = "language_info"
+    if key in ctx._cache:
+        return ctx._cache[key]
+    voice_block = _voice(ctx)
+    voice_dir = _voice_dir(ctx)
+    has_voice = bool(voice_block.get("present")) and bool(voice_dir)
+    meta_obj, meta_error, _meta_dir, _meta_path = _meta_cached(ctx)
+    raw_declared = None
+    if isinstance(ctx.manifest, dict):
+        raw_declared = ctx.manifest.get("language")
+    declared_value = raw_declared if language_mod.is_language_value(raw_declared) else None
+    persona_text = _persona_text_for_language(ctx)
+    lines_text = _lines_text_for_language(ctx)
+    if has_voice:
+        analysis = language_mod.analyze_card(
+            meta_obj if isinstance(meta_obj, dict) else {},
+            persona_text,
+            lines_text,
+            declared=declared_value,
+        )
+    else:
+        analysis = language_mod.analyze_card(
+            None, persona_text, lines_text, declared=declared_value
+        )
+    unknown_reason = ""
+    if has_voice and analysis.get("voice") == "other":
+        if not isinstance(meta_obj, dict):
+            unknown_reason = meta_error or "meta.json 不存在或不可读"
+        else:
+            symbols = meta_obj.get("symbols")
+            if not isinstance(symbols, list) or not symbols:
+                unknown_reason = "symbols 缺失、不是非空数组"
+            else:
+                unknown_reason = "symbols 无法识别为日文/中文音素集（g2p_type 兜底也未能判定）"
+    info = {
+        "applicable": _is_v3(ctx) and _norm(ctx) is not None,
+        "has_voice": has_voice,
+        "analysis": analysis,
+        "raw_declared": raw_declared,
+        "declared": declared_value,
+        "voice": analysis.get("voice"),
+        "persona": analysis.get("persona"),
+        "lines": analysis.get("lines"),
+        "consistent": bool(analysis.get("consistent")),
+        "meta": meta_obj,
+        "meta_error": meta_error,
+        "unknown_reason": unknown_reason,
+    }
+    ctx._cache[key] = info
+    return info
+
+
+def language_report(ctx):
+    """v3 卡的 ``ValidationReport["language"]``（含 declared）；非 v3 返回 ``None``。"""
+    if not _is_v3(ctx) or _norm(ctx) is None:
+        return None
+    return dict(_language_cached(ctx)["analysis"])
+
+
+def check_W8102(ctx):
+    """vits meta 读不到 / symbols 无法识别 → 标 other 的 warning（不阻止出卡）。"""
+    if not _is_v3(ctx):
+        return None
+    info = _language_cached(ctx)
+    if not info["has_voice"] or info["voice"] != "other":
+        return None
+    return issue(
+        "W8102",
+        path=_meta_rel_path(ctx),
+        detail=info["unknown_reason"] or "语言无法识别",
+    )
+
+
+def check_E8101(ctx):
+    """语音语言与人设/台词语言不一致 → error（文案列出三边具体值）。"""
+    if not _is_v3(ctx):
+        return None
+    info = _language_cached(ctx)
+    if not info["has_voice"] or info["consistent"]:
+        return None
+    detail = "voice=%s persona=%s lines=%s" % (
+        info["voice"],
+        info["persona"],
+        info["lines"],
+    )
+    return issue("E8101", path=ctx.manifest_pathname(), detail=detail)
+
+
+def check_E8103(ctx):
+    """manifest.language 显式声明与 vits meta 推出且可判定的语言冲突 → error。"""
+    if not _is_v3(ctx):
+        return None
+    info = _language_cached(ctx)
+    if not info["has_voice"]:
+        return None
+    voice = info["voice"]
+    declared = info["declared"]
+    if declared is None or voice not in ("ja", "zh"):
+        return None
+    if declared == voice:
+        return None
+    return issue(
+        "E8103",
+        path=ctx.manifest_pathname(),
+        declared=declared,
+        voice=voice,
+    )
+
+
+def check_E8104(ctx):
+    """manifest.language 值非法（只允许 ja / zh / other）→ error。"""
+    if not _is_v3(ctx):
+        return None
+    info = _language_cached(ctx)
+    raw = info["raw_declared"]
+    if raw is None or language_mod.is_language_value(raw):
+        return None
+    return issue("E8104", path=ctx.manifest_pathname(), value=_fmt(raw))
+
+
+# ---------------------------------------------------------------------------
 # 执行顺序（SPEC §6.4；E6xxx 与几个未列出的码按评审结论插入）
 # ---------------------------------------------------------------------------
 
@@ -2148,6 +2306,16 @@ RULE_PHASES = (
             check_W8001,
             check_W8002,
             check_I8001,
+        ),
+    ),
+    # step 11.6：角色语言校验（CardStudio 2.2；只对 v3 卡生效）
+    (
+        "language",
+        (
+            check_E8101,
+            check_E8103,
+            check_E8104,
+            check_W8102,
         ),
     ),
     # step 12：体积/优化提示（W2001–W2005、I*）

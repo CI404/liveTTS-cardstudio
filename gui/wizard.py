@@ -103,6 +103,31 @@ def _counts_brief(counts) -> str:
     return " · ".join(parts)
 
 
+_LANGUAGE_NAMES = {"ja": "日语", "zh": "中文"}
+
+
+def _language_line(language) -> tuple[str, str]:
+    """把 validate() / report.json 的 ``language`` 段翻成界面一行。
+
+    返回 ``(文案, 级别)``：级别 ok=一致 / warn=未识别（按 other 处理）/ error=不一致。
+    没有该键（v2 旧报告）、``voice=None``（无语音）或取值不合法时返回 ``("", "")``，
+    界面不显示语言行。判定完全来自报告，GUI 不重新计算规则。
+    """
+    if not isinstance(language, dict):
+        return "", ""
+    voice = language.get("voice")
+    if voice not in ("ja", "zh", "other"):
+        return "", ""
+    persona = language.get("persona")
+    lines = language.get("lines")
+    if language.get("consistent") is False:
+        return f"语言不一致：voice={voice} · 人设={persona} · 台词={lines}", "error"
+    if voice == "other":
+        return "语言未识别（按 other 处理）", "warn"
+    name = _LANGUAGE_NAMES.get(voice, voice)
+    return f"语言：{name}（voice={voice} · 人设={persona} · 台词={lines}）", "ok"
+
+
 class PackWizard(tk.Toplevel):
     """打包二级向导窗口（模态：``transient`` + ``grab_set``）。"""
 
@@ -535,7 +560,7 @@ class PackWizard(tk.Toplevel):
 
     def _build_step_4(self) -> tk.Frame:
         frame = self._step_frame()
-        frame.grid_rowconfigure(5, weight=1)
+        frame.grid_rowconfigure(6, weight=1)
 
         head = tk.Frame(frame, bg=theme.PANEL)
         head.grid(row=0, column=0, sticky="ew")
@@ -561,18 +586,26 @@ class PackWizard(tk.Toplevel):
         self._s4_model.grid(row=2, column=0, sticky="ew", pady=(theme.px(3), 0))
         self._s4_model.grid_remove()
 
+        # v2.2 角色语言：只在 validate() 报告带 language 段且卡有语音时显示（旧路径不显示）。
+        self._s4_language = tk.Label(
+            frame, text="", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
+            anchor="w", justify="left", wraplength=theme.px(600),
+        )
+        self._s4_language.grid(row=3, column=0, sticky="ew", pady=(theme.px(4), 0))
+        self._s4_language.grid_remove()
+
         self._s4_note = tk.Label(
             frame, text="", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
             anchor="w", justify="left", wraplength=theme.px(600),
         )
-        self._s4_note.grid(row=3, column=0, sticky="ew", pady=(theme.px(6), 0))
+        self._s4_note.grid(row=4, column=0, sticky="ew", pady=(theme.px(6), 0))
 
         # 可选：绑定 Live2D 模型（默认收起；不填目录 = 完全跳过，不影响下一步）
         self._s4_fold = widgets.Fold(
             frame, title="可选：绑定 Live2D 模型", surface=theme.PANEL,
             body_surface=theme.PANEL,
         )
-        self._s4_fold.grid(row=4, column=0, sticky="ew", pady=(theme.px(6), 0))
+        self._s4_fold.grid(row=5, column=0, sticky="ew", pady=(theme.px(6), 0))
         fold_body = self._s4_fold.body
 
         lib_row = tk.Frame(fold_body, bg=theme.PANEL)
@@ -627,7 +660,7 @@ class PackWizard(tk.Toplevel):
         self._s4_unbind_btn.pack_forget()
 
         box = tk.Frame(frame, bg=theme.PANEL)
-        box.grid(row=5, column=0, sticky="nsew", pady=(theme.px(8), 0))
+        box.grid(row=6, column=0, sticky="nsew", pady=(theme.px(8), 0))
         box.grid_rowconfigure(0, weight=1)
         box.grid_columnconfigure(0, weight=1)
         self._s4_issues = IssuesView(box, context="pack")
@@ -1128,12 +1161,14 @@ class PackWizard(tk.Toplevel):
         if self._s4_issues is None:
             return
         if controller.is_busy:
+            self._set_s4_language(None)
             self._s4_issues.set_busy("正在组装素材到临时目录…")
             self._s4_note.configure(text="正在准备素材：复制 → 校验，完成后这里会出报告。", fg=theme.TEXT_SUB)
             self._s3_report_token = None
             return
         report = controller.dir_report
         if report is None:
+            self._set_s4_language(None)
             if controller.prepare_error:
                 self._s4_issues.set_guide_text(
                     "准备素材失败：\n\n" + controller.prepare_error
@@ -1151,6 +1186,7 @@ class PackWizard(tk.Toplevel):
         if id(report) != self._s3_report_token:
             self._s4_issues.set_report(report)
             self._s3_report_token = id(report)
+        self._set_s4_language(report.get("language"))
         counts = controller.issues.counts()
         errors = counts.get("error", 0)
         warnings = counts.get("warning", 0)
@@ -1168,6 +1204,17 @@ class PackWizard(tk.Toplevel):
             )
         else:
             self._s4_note.configure(text="可以打包。", fg=theme.OK)
+
+    def _set_s4_language(self, language) -> None:
+        """显示 / 隐藏第 4 步的语言行（文案与级别全部来自报告里的 language 段）。"""
+        text, level = _language_line(language)
+        if not text:
+            self._s4_language.configure(text="")
+            self._s4_language.grid_remove()
+            return
+        color = {"warn": theme.WARN, "error": theme.ERROR}.get(level, theme.TEXT_SUB)
+        self._s4_language.configure(text=text, fg=color)
+        self._s4_language.grid()
 
     def _preview_brief(self, *, coverage: bool = False) -> str:
         preview = self.controller.model_preview
@@ -2086,6 +2133,9 @@ class PackWizard(tk.Toplevel):
         if not isinstance(report_json, dict):
             return []
         lines: list[str] = []
+        language_text, _language_level = _language_line(report_json.get("language"))
+        if language_text:
+            lines.append(language_text)
         counts = report_json.get("counts") if isinstance(report_json.get("counts"), dict) else {}
         brief = _counts_brief(counts)
         if brief:
@@ -2391,6 +2441,15 @@ class PackWizard(tk.Toplevel):
             self.update_idletasks()
         except tk.TclError:
             pass
+
+    def smoke_language_text(self) -> str:
+        """--smoke-v3 语言用例：第 4 步当前显示的语言行（未显示返回空串）。"""
+        try:
+            if not self._s4_language.winfo_manager():
+                return ""
+            return str(self._s4_language.cget("text") or "")
+        except (tk.TclError, AttributeError):
+            return ""
 
 
 class ModelChooser(tk.Toplevel):

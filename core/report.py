@@ -11,6 +11,7 @@
 import json
 
 from . import constants
+from . import language as language_mod
 
 __all__ = [
     "analyze_pmx",
@@ -180,16 +181,20 @@ def coverage_from_analysis(analysis):
 # ---------------------------------------------------------------------------
 
 
-def build_report(analysis, source_pmx="", size_bytes=0, warnings=None, errors=None):
+def build_report(
+    analysis, source_pmx="", size_bytes=0, warnings=None, errors=None, language=None
+):
     """组装一份满足 §7 形状的 report.json（缺的子字段自动补默认值）。
 
     顶层附加可选字段 ``sdef``（HANDOFF §9）：``pmxkit.analyze()`` 报 SDEF 权重
     顶点时为 ``true``，否则 ``false``；旧 report.json 没有该字段也合法（按 false 读）。
+    CardStudio 2.2：传入 ``language``（:func:`core.language.analyze_card` 的结果）时，
+    顶层追加 ``"language": {"voice", "persona", "lines", "consistent"}``（4 键）。
     """
     analysis = analysis if isinstance(analysis, dict) else {}
     source = analysis.get("source") if isinstance(analysis.get("source"), dict) else {}
     size = _as_int(source.get("sizeBytes"), 0) or _as_int(size_bytes, 0)
-    return {
+    payload = {
         "version": constants.REPORT_VERSION,
         "source": {
             "pmx": source_pmx if source_pmx else str(source.get("pmx") or ""),
@@ -202,12 +207,20 @@ def build_report(analysis, source_pmx="", size_bytes=0, warnings=None, errors=No
         "warnings": _unique_strings(_string_list(analysis.get("warnings")), warnings or []),
         "errors": _unique_strings(_string_list(analysis.get("errors")), errors or []),
     }
+    if language is not None:
+        payload["language"] = language_mod.report_language(language)
+    return payload
 
 
-def minimal_report(source_pmx="", size_bytes=0, warnings=None, errors=None):
+def minimal_report(source_pmx="", size_bytes=0, warnings=None, errors=None, language=None):
     """最小 report.json（无 pmxkit / 非 PMX 的 v3 卡也满足必需字段）。"""
     return build_report(
-        {}, source_pmx=source_pmx, size_bytes=size_bytes, warnings=warnings, errors=errors
+        {},
+        source_pmx=source_pmx,
+        size_bytes=size_bytes,
+        warnings=warnings,
+        errors=errors,
+        language=language,
     )
 
 

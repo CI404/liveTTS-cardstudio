@@ -52,7 +52,7 @@ $py='D:\VITS更新计划\4_训练工具\vits-upgrade\.venv\Scripts\python.exe'
 | 1 | 上传外观 | 三选一：**Live2D 模型**（选模型目录，容错在当前层 / 下一层 / 上一层找 `*.model3.json`，多个候选弹深色选择框）/ **3D 模型**（选 `.pmx` / `.gltf` / `.glb` 文件，或选含模型的目录，自动取第一个模型）/ **只有语音**（不做外观） |
 | 2 | 上传语音 | 选语音包目录（认 `meta.json` 或下一层 `vits/meta.json`）；显示采样率/说话人数/大小/G2P；选到 `.pth` 目录时给出转换命令 |
 | 3 | 卡片信息 | ID 实时校验、名字（留空用目录名）、副标题/作者、取景；显示自动带上的 `persona.txt` / `lines.json` |
-| 4 | 检查素材 | 后台把素材组装到 `%TEMP%\cardstudio-wizard-*`（同卷硬链接、跨卷复制）→ 带 `fmt` / `pmx` / `live2d_hint` 校验 → 复用 `IssuesView` 显示报告；红错锁下一步；可选折叠区「绑定 Live2D 模型」 |
+| 4 | 检查素材 | 后台把素材组装到 `%TEMP%\cardstudio-wizard-*`（同卷硬链接、跨卷复制）→ 带 `fmt` / `pmx` / `live2d_hint` 校验 → 复用 `IssuesView` 显示报告；v2.2 起摘要区多一行角色语言（见下）；红错锁下一步；可选折叠区「绑定 Live2D 模型」 |
 | 5 | 打包完成 | 选输出位置（默认素材目录同级 + `<id>.lcard`，目录不存在可一键创建）→ 字节进度 / 取消 → 成功后短暂停留再进结果页 |
 
 状态只有一份：所有输入都绑 `PackTab` 的 `StringVar`，校验/打包/复校任务也都在
@@ -71,6 +71,21 @@ $py='D:\VITS更新计划\4_训练工具\vits-upgrade\.venv\Scripts\python.exe'
 - **只有语音**：`fmt="3"`，不复制外观。
 - 3D / 只有语音若在第 4 步绑定了 Live2D 模型，`live2d_hint` 取自绑定的模型（可选）。
   绑定变化后会自动重新校验（只重跑 validate，不重拷素材）。
+
+### 第 4 步「角色语言」一行（v2.2）
+
+第 4 步摘要区（「模型概况」与「可以打包」之间）读取 `validate()` 报告里的可选键
+`language = {"voice","persona","lines","consistent","declared"}`（仅 v3 卡带；v2 旧卡没有
+该键、无语音卡 `voice=None` 时都不显示，兼容旧 core 报告）。按 `consistent` / `voice` 只做展示：
+
+| 报告 | 界面文案 | 颜色 |
+|---|---|---|
+| 一致且 voice=ja / zh | `语言：中文（voice=zh · 人设=zh · 台词=zh）` / `语言：日语（voice=ja · 人设=ja · 台词=ja）` | `TEXT_SUB` |
+| `consistent=False` | `语言不一致：voice=ja · 人设=zh · 台词=zh` | `ERROR`，同页 IssuesView 列出 `E8101`，下一步由错误计数禁用 |
+| voice=other | `语言未识别（按 other 处理）` | `WARN`（`W8102` 允许出卡） |
+
+规则判定与校验全在 core（`E8101` / `E8103` / `E8104` / `W8102`），GUI 不重算、不改门禁逻辑；
+结果页「详情」折叠里若有 `report.json.language` 也会在第一行显示同一行文案。
 
 ### 第 4 步「可选：绑定 Live2D 模型」（默认收起）
 
@@ -128,6 +143,22 @@ $py='D:\VITS更新计划\4_训练工具\vits-upgrade\.venv\Scripts\python.exe'
 `[smoke] 跳过 v3 场景：…` / `[smoke] 跳过 v3 匹配场景：…` 并继续（退出码仍为 0）。
 `--smoke-v3` 的看门狗放宽到 30 秒。
 
+`--smoke-v3`（真 core）在常规 v3 流程与匹配场景之间还会跑 **v2.2 语言用例**：把
+`samples/minimal-src` 拷到 `%TEMP%\cardstudio-lang-src-*`，保留日语语音、把 `persona.txt` /
+`lines.json` 换成中文，用「只有语音」（v3）走向导到第 4 步，断言报告
+`voice=ja persona=zh lines=zh consistent=False`、出现 `E8101`、下一步
+`state=('disabled',)`、页面显示 `语言不一致…`，并截 `cardstudio-smoke-v3-language.png`。日志行形如：
+
+```
+[smoke] v2.2 语言用例：E8101 voice=ja persona=zh，下一步 state=('disabled',)
+[smoke] v2.2 语言页语言行：语言不一致：voice=ja · 人设=zh · 台词=zh
+```
+
+同时（存在才做）validate 中文测试卡 `E:\liveTTS\_cards\zh_voice_test_v3.lcard`，打印
+`[smoke] v2.2 中文测试卡：语言：voice=zh persona=zh lines=zh consistent=True`。语言用例只在
+`%TEMP%` 下造素材，不往 `_cards` 写文件；MOCK 后端不产出语言校验，`--smoke-v3` 不加 `--real`
+时打印一行跳过（真数据验收用 `--smoke --real --smoke-v3`）。
+
 冒烟内置看门狗（默认 20 秒；`--smoke-v3` 30 秒）：卡死会打印
 `[smoke] WATCHDOG TIMEOUT at step=N` 并以退出码 1 结束，不会挂在那里等外部杀进程。
 
@@ -159,6 +190,8 @@ $py='D:\VITS更新计划\4_训练工具\vits-upgrade\.venv\Scripts\python.exe'
 `hint_from_live2d(model_dir)`、`unpack(lcard, dest)`、`inspect(lcard)`。`pack` 的
 `meta` 键按 core docstring 的约定传 `id/name/subtitle/author/view_hint`。报告字段
 严格按 SPEC §6.0（`ok/parsable/importable/issues/normalized_manifest`）。
+`validate()` 自 v2.2 起可带可选键 `language`（仅 v3 报告）：GUI 只在第 4 步语言行与
+结果页「详情」里只读展示，不重算规则；没有该键时走旧路径、不显示语言行。
 
 两个可选依赖直接在 GUI 里按需 import（缺失时降级，不挡打包）：
 

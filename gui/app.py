@@ -55,7 +55,7 @@ from gui.screenshot import capture_window_png  # noqa: E402
 from gui.widgets import GhostButton, Pill, SegmentedTabs  # noqa: E402
 
 APP_TITLE = "CardStudio — 角色卡打包工具"
-VERSION = "2.1"
+VERSION = "2.2"
 
 
 # ---------------------------------------------------------------------------
@@ -128,6 +128,8 @@ class CardStudioApp(tk.Tk):
         self._smoke_cancel = False
         self._smoke_v3 = False
         self._smoke_v3_skipped = False
+        self._smoke_language_requested = False
+        self._smoke_language_done = False
         self._smoke_match_packing = False
         self._smoke_match_done = False
         self._smoke_temp_dirs: list[str] = []
@@ -519,6 +521,8 @@ class CardStudioApp(tk.Tk):
         self._smoke_do_pack = bool(do_pack or v3)
         self._smoke_cancel = bool(cancel)
         self._smoke_v3_skipped = False
+        self._smoke_language_requested = bool(v3)
+        self._smoke_language_done = False
         self._smoke_match_packing = False
         self._smoke_match_done = False
         stem = "cardstudio-smoke"
@@ -1043,7 +1047,181 @@ class CardStudioApp(tk.Tk):
         self.after(120, self._smoke_after_guide)
 
     def _smoke_after_guide(self) -> None:
-        """v3 场景：常规流程走完后，再跑一段 Live2D 模型匹配冒烟。"""
+        """v3 场景：常规流程走完后，先跑 v2.2 语言用例，再跑 Live2D 模型匹配冒烟。"""
+        if self._smoke_language_requested and not self._smoke_language_done:
+            self.after(120, self._smoke_v3_language_start)
+            return
+        if self._smoke_v3 and not self._smoke_match_done:
+            self.after(120, self._smoke_v3_match_start)
+        else:
+            self.after(120, self._smoke_finish)
+
+    # ---- v2.2 语言用例（--smoke-v3） -----------------------------------
+
+    def _smoke_v3_language_start(self) -> None:
+        """语言不一致用例：日语语音 + 中文人设/台词 → v3 校验应报 E8101 并禁用下一步。
+
+        素材只写 %TEMP% 下的临时目录（结束统一清理），不往 _cards 写任何文件；
+        顺手用中文测试卡做一次正样本 validate（存在才做）。
+        """
+        self._smoke_language_done = True
+        if self.is_mock:
+            print("[smoke] 跳过 v2.2 语言用例：MOCK 后端不产出语言校验（加 --real 运行）")
+            self.after(0, self._smoke_after_language)
+            return
+        self._smoke_v3_zh_sample()
+        sample = Path(self.samples_dir) / "minimal-src"
+        if not sample.is_dir():
+            print(f"[smoke] 跳过 v2.2 语言用例：未找到 {sample}")
+            self.after(0, self._smoke_after_language)
+            return
+        try:
+            root = Path(tempfile.mkdtemp(prefix="cardstudio-lang-src-"))
+            self._smoke_temp_dirs.append(str(root))
+            card = root / "card"
+            shutil.copytree(sample, card)
+            # 语音保持 minimal-src 的日语 symbols；只把人设与台词换成中文。
+            (card / "persona.txt").write_text(
+                "这是一个语言不一致的测试角色。\n", encoding="utf-8"
+            )
+            lines = {
+                "model": "lang_mismatch",
+                "sample_rate": 22050,
+                "lines": [{"key": "hello", "text": "你好，这是一句中文台词。"}],
+            }
+            (card / "lines.json").write_text(
+                json.dumps(lines, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            self.pack_tab.apply_smoke_data(
+                kind="voice",
+                voice_dir=str(card / "vits"),
+                out_path=str(root / "lang-mismatch-out.lcard"),
+                card_id="lang_mismatch",
+                name="语言不一致用例",
+                subtitle="v2.2 语言用例（临时素材）",
+                author="CardStudio",
+            )
+            print(
+                "[smoke] v2.2 语言用例素材：语音="
+                f"{card / 'vits'}（ja），人设/台词=中文（临时目录 {root}）"
+            )
+            self.pack_tab.open_wizard()
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            self._smoke_fail(f"v2.2 语言用例：准备素材异常：{exc!r}")
+            self.after(0, self._smoke_after_language)
+            return
+        if self.pack_tab.wizard is None:
+            self._smoke_fail("v2.2 语言用例：打包向导没有打开")
+            self.after(0, self._smoke_after_language)
+            return
+        self.after(120, self._smoke_v3_language_drive)
+
+    def _smoke_v3_zh_sample(self) -> None:
+        """中文测试卡（voice/persona/lines 全 zh）做正样本 validate，存在才做。"""
+        lcard = Path(r"E:\liveTTS\_cards\zh_voice_test_v3.lcard")
+        if not lcard.is_file():
+            return
+        try:
+            report = self.backend.validate(str(lcard), mode="lcard")
+        except Exception as exc:  # noqa: BLE001
+            self._smoke_fail(f"v2.2 中文测试卡：validate 异常：{exc!r}")
+            return
+        language = report.get("language") if isinstance(report, dict) else None
+        if not isinstance(language, dict):
+            self._smoke_fail("v2.2 中文测试卡：报告没有 language 段")
+            return
+        print(
+            "[smoke] v2.2 中文测试卡：语言："
+            f"voice={language.get('voice')} persona={language.get('persona')} "
+            f"lines={language.get('lines')} consistent={language.get('consistent')}"
+        )
+        if (
+            language.get("voice") != "zh"
+            or language.get("persona") != "zh"
+            or language.get("lines") != "zh"
+            or language.get("consistent") is not True
+            or report.get("ok") is not True
+        ):
+            self._smoke_fail(f"v2.2 中文测试卡：语言判定或校验结果不符合预期（{language!r}）")
+
+    def _smoke_v3_language_drive(self) -> None:
+        if self._smoke_aborted:
+            return
+        wizard = self.pack_tab.wizard
+        if wizard is None:
+            self._smoke_fail("v2.2 语言用例：打包向导没有打开")
+            self.after(0, self._smoke_after_language)
+            return
+        if self.pack_tab.is_busy:
+            if time.monotonic() < self._smoke_deadline:
+                self.after(120, self._smoke_v3_language_drive)
+                return
+            self._smoke_fail("v2.2 语言用例：等待素材校验完成超时")
+            self._smoke_close_wizard()
+            self.after(0, self._smoke_after_language)
+            return
+        step = wizard.step
+        if step in (1, 2, 3):
+            ok, reason = wizard.smoke_try_next()
+            if not ok:
+                self._smoke_fail(f"v2.2 语言用例：向导第 {step} 步不能继续：{reason}")
+                self._smoke_close_wizard()
+                self.after(0, self._smoke_after_language)
+                return
+            self.after(80, self._smoke_v3_language_drive)
+            return
+        if step != 4:
+            self._smoke_fail(f"v2.2 语言用例：应停在第 4 步，实际 step={step}")
+            self._smoke_close_wizard()
+            self.after(0, self._smoke_after_language)
+            return
+
+        report = self.pack_tab.dir_report
+        report = report if isinstance(report, dict) else {}
+        language = report.get("language")
+        language = language if isinstance(language, dict) else {}
+        codes = [
+            str(item.get("code") or "")
+            for item in (report.get("issues") or [])
+            if isinstance(item, dict)
+        ]
+        state = wizard.smoke_state()
+        next_state = tuple(state.get("next_state") or ())
+        voice = language.get("voice")
+        persona = language.get("persona")
+        lines = language.get("lines")
+        consistent = language.get("consistent")
+        has_e8101 = "E8101" in codes
+        print(
+            f"[smoke] v2.2 语言用例：{'E8101' if has_e8101 else '未报 E8101'} "
+            f"voice={voice} persona={persona}，下一步 state={next_state}"
+        )
+        line_text = wizard.smoke_language_text()
+        print(f"[smoke] v2.2 语言页语言行：{line_text or '（无）'}")
+        if not has_e8101:
+            self._smoke_fail("v2.2 语言用例：校验没有报 E8101")
+        if voice != "ja" or persona != "zh" or lines != "zh" or consistent is not False:
+            self._smoke_fail(f"v2.2 语言用例：语言判定不符合预期（{language!r}）")
+        if next_state != ("disabled",):
+            self._smoke_fail(f"v2.2 语言用例：第 4 步下一步没有禁用（state={next_state}）")
+        if "语言不一致" not in line_text:
+            self._smoke_fail(f"v2.2 语言用例：第 4 步没有显示语言不一致（{line_text!r}）")
+        elif "voice=ja" not in line_text or "人设=zh" not in line_text:
+            self._smoke_fail(f"v2.2 语言用例：语言行内容不完整（{line_text!r}）")
+        try:
+            advanced, _reason = wizard.smoke_try_next()
+            if advanced:
+                self._smoke_fail("v2.2 语言用例：第 4 步没有被拦住")
+        except tk.TclError as exc:
+            self._smoke_fail(f"v2.2 语言用例：检查第 4 步门禁异常：{exc!r}")
+        self._smoke_wizard_shot("language")
+        self._smoke_close_wizard()
+        self.after(150, self._smoke_after_language)
+
+    def _smoke_after_language(self) -> None:
+        if self._smoke_aborted:
+            return
         if self._smoke_v3 and not self._smoke_match_done:
             self.after(120, self._smoke_v3_match_start)
         else:
@@ -1443,8 +1621,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--smoke-v3",
         action="store_true",
         help=(
-            "冒烟时走 v3 场景：3D 模型（Clukay.pmx）检查 + 打包，并用 "
-            "E:\\liveTTS\\_cards 验证 Live2D 匹配（素材缺失时跳过，不判失败）"
+            "冒烟时走 v3 场景：3D 模型（Clukay.pmx）检查 + 打包，v2.2 语言不一致用例"
+            "（E8101，临时素材），并用 E:\\liveTTS\\_cards 验证 Live2D 匹配"
+            "（素材缺失时跳过，不判失败）"
         ),
     )
     parser.add_argument(

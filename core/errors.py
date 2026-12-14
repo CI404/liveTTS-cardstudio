@@ -14,7 +14,8 @@
 
 旧 96 条 SPEC 校验码 + 5 条 E7xxx 打包码（共 101 条）是稳定接口，原样保留；
 CardStudio 2.0 的卡 v3 校验追加 9 条（E8001–E8006 / W8001–W8002 / I8001），
-统一放在 ``_V3_*_MESSAGES`` 表里。
+统一放在 ``_V3_*_MESSAGES`` 表里；CardStudio 2.2 的角色语言校验再追加 4 条
+（E8101 / E8103 / E8104 / W8102），放在 ``_LANGUAGE_*_MESSAGES`` 表里。
 """
 
 from dataclasses import dataclass
@@ -508,6 +509,41 @@ _V3_INFO_MESSAGES = {
 
 
 # ---------------------------------------------------------------------------
+# 角色语言校验（CardStudio 2.2 追加；CARDSTUDIO_REQUEST_v2.2 §1）
+#
+# E8101 语音语言 ≠ 人设/台词语言；E8103 manifest.language 与 vits meta 冲突；
+# E8104 manifest.language 非法；W8102 meta 读不到 / 符号表无法识别（标 other 放行）。
+# ---------------------------------------------------------------------------
+
+_LANGUAGE_ERROR_MESSAGES = {
+    "E8101": (
+        "角色语言不一致：{detail}（vits/meta.json 符号表判定的语音语言必须与"
+        " persona.txt / lines.json 一致）",
+        "把语音模型换成与人格/台词同语言的模型，或把人格与台词改成与语音一致的语言后重新打包",
+    ),
+    "E8103": (
+        "manifest.language 与 vits/meta.json 冲突：manifest.language={declared}，voice={voice}",
+        "去掉 manifest.language（或 --language）让打包器按 vits/meta.json 自动推断，"
+        "或改成与 voice 相同的语言",
+    ),
+    "E8104": (
+        "manifest.language 值非法：{value}（只允许 ja / zh / other）",
+        "把 manifest.language 改成 ja / zh / other",
+    ),
+}
+
+_LANGUAGE_WARNING_MESSAGES = {
+    "W8102": (
+        "无法从语音 meta.json 判定语言（{detail}），已标为 other（允许出卡）",
+        "检查 vits/meta.json 的 symbols 是否为正常的日文 Open JTalk 音素集或中文拼音音素集；"
+        "也可用 `pack --language ja|zh|other` 显式声明",
+    ),
+}
+
+_LANGUAGE_INFO_MESSAGES = {}
+
+
+# ---------------------------------------------------------------------------
 # 打包 / 写盘阶段（E7xxx，SPEC §6 之外的运行时错误组）
 #
 # 这 5 个码不参与「96 条校验规则」：它们只由 pack() 产出，不出现在 validate()
@@ -550,6 +586,9 @@ def _build_table():
         (LEVEL_ERROR, _V3_ERROR_MESSAGES),
         (LEVEL_WARNING, _V3_WARNING_MESSAGES),
         (LEVEL_INFO, _V3_INFO_MESSAGES),
+        (LEVEL_ERROR, _LANGUAGE_ERROR_MESSAGES),
+        (LEVEL_WARNING, _LANGUAGE_WARNING_MESSAGES),
+        (LEVEL_INFO, _LANGUAGE_INFO_MESSAGES),
         (LEVEL_ERROR, _PACK_MESSAGES),
     ):
         for code, (message, hint) in mapping.items():
@@ -557,7 +596,7 @@ def _build_table():
     return table
 
 
-#: 全部码（旧 96 + v3 追加 9 + 5 条打包码），``code -> ErrorDef``
+#: 全部码（旧 96 + v3 追加 9 + 语言 4 + 5 条打包码），``code -> ErrorDef``
 ERRORS = _build_table()
 
 #: 按码段排序的全部码
@@ -570,11 +609,23 @@ LEGACY_SPEC_CODES = tuple(
 V3_CODES = tuple(
     sorted(_V3_ERROR_MESSAGES) + sorted(_V3_WARNING_MESSAGES) + sorted(_V3_INFO_MESSAGES)
 )
-#: validate() 会产出的全部校验码（旧 96 + v3 9）
-SPEC_CODES = tuple(sorted(LEGACY_SPEC_CODES + V3_CODES))
-ERROR_CODES = tuple(sorted(_ERROR_MESSAGES) + sorted(_V3_ERROR_MESSAGES))
-WARNING_CODES = tuple(sorted(_WARNING_MESSAGES) + sorted(_V3_WARNING_MESSAGES))
-INFO_CODES = tuple(sorted(_INFO_MESSAGES) + sorted(_V3_INFO_MESSAGES))
+#: CardStudio 2.2 角色语言校验追加的 4 条（E8101 / E8103 / E8104 / W8102）
+LANGUAGE_CODES = tuple(
+    sorted(_LANGUAGE_ERROR_MESSAGES)
+    + sorted(_LANGUAGE_WARNING_MESSAGES)
+    + sorted(_LANGUAGE_INFO_MESSAGES)
+)
+#: validate() 会产出的全部校验码（旧 96 + v3 9 + 语言 4）
+SPEC_CODES = tuple(sorted(LEGACY_SPEC_CODES + V3_CODES + LANGUAGE_CODES))
+ERROR_CODES = tuple(
+    sorted(_ERROR_MESSAGES) + sorted(_V3_ERROR_MESSAGES) + sorted(_LANGUAGE_ERROR_MESSAGES)
+)
+WARNING_CODES = tuple(
+    sorted(_WARNING_MESSAGES) + sorted(_V3_WARNING_MESSAGES) + sorted(_LANGUAGE_WARNING_MESSAGES)
+)
+INFO_CODES = tuple(
+    sorted(_INFO_MESSAGES) + sorted(_V3_INFO_MESSAGES) + sorted(_LANGUAGE_INFO_MESSAGES)
+)
 #: 打包阶段错误（E7xxx）
 PACK_CODES = tuple(sorted(_PACK_MESSAGES))
 #: 任何 E 段错误码（validate 用来判定 ok/importable）
@@ -624,7 +675,7 @@ def default_message(code):
 
 
 def verify_table():
-    """自检码表：旧 59/25/12 + v3 6/2/1、打包码 5 条、码段与级别一致。
+    """自检码表：旧 59/25/12 + v3 6/2/1 + 语言 3/1/0、打包码 5 条、码段与级别一致。
 
     返回 ``None``；发现问题抛 ``AssertionError``（这是实现自检，不是用户输入）。
     """
@@ -636,13 +687,25 @@ def verify_table():
     assert len(_V3_WARNING_MESSAGES) == 2, "v3 warning 码应为 2 条，实际 %d" % len(_V3_WARNING_MESSAGES)
     assert len(_V3_INFO_MESSAGES) == 1, "v3 info 码应为 1 条，实际 %d" % len(_V3_INFO_MESSAGES)
     assert len(V3_CODES) == 9, "v3 总码数应为 9，实际 %d" % len(V3_CODES)
-    assert len(ERROR_CODES) == 65, "error 码应为 65 条，实际 %d" % len(ERROR_CODES)
-    assert len(WARNING_CODES) == 27, "warning 码应为 27 条，实际 %d" % len(WARNING_CODES)
+    assert len(_LANGUAGE_ERROR_MESSAGES) == 3, (
+        "语言 error 码应为 3 条，实际 %d" % len(_LANGUAGE_ERROR_MESSAGES)
+    )
+    assert len(_LANGUAGE_WARNING_MESSAGES) == 1, (
+        "语言 warning 码应为 1 条，实际 %d" % len(_LANGUAGE_WARNING_MESSAGES)
+    )
+    assert len(_LANGUAGE_INFO_MESSAGES) == 0, (
+        "语言 info 码应为 0 条，实际 %d" % len(_LANGUAGE_INFO_MESSAGES)
+    )
+    assert len(LANGUAGE_CODES) == 4, "语言总码数应为 4，实际 %d" % len(LANGUAGE_CODES)
+    assert len(ERROR_CODES) == 68, "error 码应为 68 条，实际 %d" % len(ERROR_CODES)
+    assert len(WARNING_CODES) == 28, "warning 码应为 28 条，实际 %d" % len(WARNING_CODES)
     assert len(INFO_CODES) == 13, "info 码应为 13 条，实际 %d" % len(INFO_CODES)
-    assert len(SPEC_CODES) == 105, "总码数应为 105，实际 %d" % len(SPEC_CODES)
+    assert len(SPEC_CODES) == 109, "总码数应为 109，实际 %d" % len(SPEC_CODES)
     assert len(PACK_CODES) == 5, "打包码应为 5 条，实际 %d" % len(PACK_CODES)
-    assert len(ALL_CODES) == 110, "全部码应为 110 条，实际 %d" % len(ALL_CODES)
+    assert len(ALL_CODES) == 114, "全部码应为 114 条，实际 %d" % len(ALL_CODES)
     assert not (set(LEGACY_SPEC_CODES) & set(V3_CODES)), "旧码与 v3 码不得重叠"
+    assert not (set(LEGACY_SPEC_CODES) & set(LANGUAGE_CODES)), "旧码与语言码不得重叠"
+    assert not (set(V3_CODES) & set(LANGUAGE_CODES)), "v3 码与语言码不得重叠"
     for code, definition in ERRORS.items():
         expected = {
             "E": LEVEL_ERROR,

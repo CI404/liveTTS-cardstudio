@@ -92,7 +92,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build_exe.ps1
 python -m unittest discover -s tests -v
 ```
 
-494 个用例（含 v3 的 136 个、pmxkit 53、live2dkit 69）。覆盖范围：
+556 个用例（含 v3 的 136 个、pmxkit 53、live2dkit 69、语言 62）。覆盖范围：
 
 - `test_samples.py` 逐个夹具对期望错误码（反斜杠、路径穿越、非法 id、缺贴图…）
 - `test_roundtrip.py` 打包 → 校验 → 解包 → 逐文件哈希比对

@@ -13,6 +13,8 @@ SPEC 相关章节：
 * §7.3 写 v2 的硬规则
 * PACKER_HANDOFF §12.2 卡 v3：``contents.anim`` / ``contents.live2dHint``
 * PACKER_ALIGN_v3 D1/D4：写 v3（默认）；读继续兼容 v1/v2；Live2D 卡仍写 v2
+* CARDSTUDIO_REQUEST_v2.2 §1：v3 顶层 ``language``（ja / zh / other），由
+  :mod:`core.language` 从 ``vits/meta.json`` 符号表推出；显式声明可覆盖
 
 本模块不抛用户可见异常：所有文件读取失败都退化成「读不到」，
 由 validate.py 的规则给出对应 error/warning。
@@ -24,6 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import constants
+from . import language as language_mod
 from . import pmxlayout
 
 __all__ = [
@@ -36,6 +39,7 @@ __all__ = [
     "is_valid_id",
     "default_id_from_dir",
     "read_sample_rate",
+    "read_voice_meta",
     "find_avatar_entry",
     "utc_now",
 ]
@@ -126,6 +130,7 @@ def normalize(raw):
           "source_version": 1 | 2 | 3 | None,
           "id": "...", "name": "...", "subtitle": "...", "author": "...",
           "createdAt": "...",
+          "language": "ja" | "zh" | "other" | "",   # 原样读取；缺省为空串
           "contents": {
             "avatar": {"present": bool, "type": str, "entry": str, "viewHint": str},
             "voice":  {"present": bool, "dir": str, "sampleRate": number},
@@ -268,6 +273,7 @@ def normalize(raw):
         "subtitle": _text(raw.get("subtitle")),
         "author": _text(raw.get("author")),
         "createdAt": _text(raw.get("createdAt")),
+        "language": _text(raw.get("language")),
         "contents": {
             "avatar": avatar,
             "voice": voice,
@@ -289,12 +295,8 @@ def read_sample_rate(meta_path):
 
     打包器必须用这个值写 ``contents.voice.sampleRate``（SPEC §5.3 L7）。
     """
-    try:
-        with open(meta_path, "r", encoding="utf-8-sig") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError, UnicodeError):
-        return None
-    if not isinstance(data, dict):
+    data = read_voice_meta(meta_path)
+    if data is None:
         return None
     value = data.get("sample_rate")
     if isinstance(value, bool):
@@ -304,6 +306,36 @@ def read_sample_rate(meta_path):
     if isinstance(value, float) and value > 0 and float(value).is_integer():
         return int(value)
     return None
+
+
+def read_voice_meta(meta_path):
+    """读 ``vits/meta.json`` 顶层对象；读不到/非法/非对象返回 ``None``（不抛异常）。"""
+    try:
+        with open(meta_path, "r", encoding="utf-8-sig") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError, UnicodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _resolve_manifest_language(explicit, meta, source_manifest, inferred):
+    """决定 v3 的 ``manifest.language``。
+
+    优先级：显式 ``language`` 参数 > ``meta["language"]`` > 源目录已有
+    ``manifest.json`` 的顶层 ``language`` > 从 ``vits/meta.json`` 推断的值。
+    显式参数 / ``meta["language"]`` 非法抛 ``ValueError``（调用方编程错误）；
+    源 manifest 里的非法值原样带入候选 manifest，由校验报 E8104。
+    """
+    raw = explicit if explicit not in (None, "") else meta.get("language")
+    if raw is not None and raw != "":
+        if not language_mod.is_language_value(raw):
+            raise ValueError("language 只能是 ja / zh / other，收到：%r" % (raw,))
+        return raw
+    if isinstance(source_manifest, dict):
+        inherited = source_manifest.get("language")
+        if isinstance(inherited, str) and inherited:
+            return inherited
+    return inferred
 
 
 def find_avatar_entry(src_dir):
@@ -456,7 +488,9 @@ def _source_is_v3(source_manifest):
     return False
 
 
-def build_manifest_info(src_dir, meta=None, *, fmt=None, pmx=None, live2d_hint=None):
+def build_manifest_info(
+    src_dir, meta=None, *, fmt=None, pmx=None, live2d_hint=None, language=None
+):
     """构建 manifest 并返回打包需要的附带信息。
 
     :param src_dir: 素材目录（卡根，不要求 manifest.json）。
@@ -465,8 +499,11 @@ def build_manifest_info(src_dir, meta=None, *, fmt=None, pmx=None, live2d_hint=N
     :param fmt: ``"auto"`` / ``"2"`` / ``"3"``；缺省取 ``meta["format"]``，再缺省 auto。
     :param pmx: PMX 路径（相对素材目录或绝对路径）；缺省取 ``meta["pmx"]`` 或自动扫描。
     :param live2d_hint: 写进 ``contents.live2dHint`` 的 dict；缺省取 ``meta["live2d_hint"]``。
+    :param language: 显式声明 v3 的 ``manifest.language``（``ja`` / ``zh`` / ``other``）；
+        缺省取 ``meta["language"]``，再缺省沿用源目录已有 manifest 的 ``language``，
+        最后用 ``vits/meta.json`` 符号表推断的值。非法显式值抛 ``ValueError``。
     :return: ``{"manifest", "version", "extra_files", "pmx_plan", "prune_prefixes",
-        "avatar_entry", "format"}``。
+        "avatar_entry", "format", "language"}``。
 
     版本选择（PACKER_ALIGN_v3 D4）：
 
@@ -519,6 +556,21 @@ def build_manifest_info(src_dir, meta=None, *, fmt=None, pmx=None, live2d_hint=N
     else:
         version = int(fmt_value)
 
+    # CardStudio 2.2：角色语言（仅 v3 写入；v2 保持旧结构不动）。
+    # 显式值先校验（即使 v2 也拦住非法 API 参数）；源 manifest 里的非法值交给 E8104。
+    explicit_language = language if language is not None else meta.get("language")
+    if (
+        explicit_language is not None
+        and explicit_language != ""
+        and not language_mod.is_language_value(explicit_language)
+    ):
+        raise ValueError("language 只能是 ja / zh / other，收到：%r" % (explicit_language,))
+    voice_meta = read_voice_meta(root / constants.VOICE_DIR_DEFAULT / constants.VOICE_META_FILE)
+    inferred_language = language_mod.detect_voice_language(voice_meta)
+    resolved_language = _resolve_manifest_language(
+        language, meta, source_manifest, inferred_language
+    )
+
     dir_name = root.name or "card"
     card_id = _text(meta.get("id")).strip() or default_id_from_dir(dir_name)
     name = _text(meta.get("name")).strip() or dir_name
@@ -566,8 +618,10 @@ def build_manifest_info(src_dir, meta=None, *, fmt=None, pmx=None, live2d_hint=N
         "subtitle": subtitle,
         "author": author,
         "createdAt": utc_now(),
-        "contents": contents,
     }
+    if version == constants.WRITE_FORMAT_VERSION:
+        manifest_obj["language"] = resolved_language
+    manifest_obj["contents"] = contents
 
     # v3 不内嵌 Live2D：源目录里的 live2d 外观目录不复制进卡（用户自行导入 + 绑定）
     prune_prefixes = []
@@ -590,6 +644,7 @@ def build_manifest_info(src_dir, meta=None, *, fmt=None, pmx=None, live2d_hint=N
         "prune_prefixes": prune_prefixes,
         "prune_dir": prune_dir,
         "avatar_entry": avatar_entry,
+        "language": manifest_obj.get("language"),
     }
 
 

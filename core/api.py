@@ -40,7 +40,17 @@ __all__ = [
 ]
 
 
-def validate(path, *, mode="auto", target_dir=None, meta=None, fmt=None, pmx=None, live2d_hint=None):
+def validate(
+    path,
+    *,
+    mode="auto",
+    target_dir=None,
+    meta=None,
+    fmt=None,
+    pmx=None,
+    live2d_hint=None,
+    language=None,
+):
     """校验一个 .lcard 或一个素材目录。
 
     :param path: 文件路径或素材目录路径。
@@ -52,11 +62,14 @@ def validate(path, *, mode="auto", target_dir=None, meta=None, fmt=None, pmx=Non
     :param fmt: 可选；素材目录模式下指定候选 manifest 的写入版本 ``"auto"`` / ``"2"`` / ``"3"``。
     :param pmx: 可选；素材目录模式下指定 PMX 路径（相对素材目录或绝对路径）。
     :param live2d_hint: 可选；素材目录模式下写进 ``contents.live2dHint`` 的 dict。
+    :param language: 可选；素材目录模式下显式声明候选 manifest 的 ``language``
+        （``ja`` / ``zh`` / ``other``）；缺省按 ``vits/meta.json`` 推断。
     :return: SPEC §6.0 的 ValidationReport::
 
         {"ok": bool, "parsable": bool, "importable": bool,
          "issues": [{"code","level","path","message","hint"}...],
-         "normalized_manifest": dict | None}
+         "normalized_manifest": dict | None,
+         "language": {"voice","persona","lines","consistent","declared"} | 仅 v3 卡}
     """
     return validate_mod.validate_path(
         path,
@@ -66,6 +79,7 @@ def validate(path, *, mode="auto", target_dir=None, meta=None, fmt=None, pmx=Non
         fmt=fmt,
         pmx=pmx,
         live2d_hint=live2d_hint,
+        language=language,
     )
 
 
@@ -79,6 +93,7 @@ def pack(
     fmt=None,
     pmx=None,
     live2d_hint=None,
+    language=None,
 ):
     """把素材目录打包成 .lcard。
 
@@ -92,6 +107,8 @@ def pack(
         有 pmx/gltf/image 内容写 v3；只有 live2d 内容写 v2；``"2"``/``"3"`` 强制。
     :param pmx: PMX 路径（相对素材目录或绝对路径）；缺省自动扫描素材目录 ``*.pmx``。
     :param live2d_hint: 写进 ``contents.live2dHint`` 的 dict（CLI ``--hint-from`` 算出来）。
+    :param language: 显式声明 v3 的 ``manifest.language``（``ja`` / ``zh`` / ``other``）；
+        缺省按 ``vits/meta.json`` 符号表推断（写入 ``--format 3`` 的 manifest 顶层）。
     :return: ``{"ok", "out_path", "bytes", "entries", "report", "source_report",
         "error", "report_json", "manifest_version"}``；``report`` 是对产物再跑一次
         ``.lcard`` 校验的结果，``source_report`` 是素材目录模式的结果（§6.6）。
@@ -105,6 +122,7 @@ def pack(
         fmt=fmt,
         pmx=pmx,
         live2d_hint=live2d_hint,
+        language=language,
     )
 
 
@@ -167,8 +185,8 @@ def build_manifest(src_dir, meta=None, **kwargs):
     （交给校验报 E2006，SPEC §2.2 禁止静默截断）。
 
     关键字参数：``fmt``（``"auto"`` / ``"2"`` / ``"3"``）、``pmx``（PMX 路径）、
-    ``live2d_hint``（hint dict）；也可写在 ``meta["format"]`` / ``meta["pmx"]`` /
-    ``meta["live2d_hint"]`` 里。
+    ``live2d_hint``（hint dict）、``language``（``ja`` / ``zh`` / ``other``）；也可写在
+    ``meta["format"]`` / ``meta["pmx"]`` / ``meta["live2d_hint"]`` / ``meta["language"]`` 里。
     """
     return manifest_mod.build_manifest(src_dir, meta, **kwargs)
 
@@ -194,5 +212,5 @@ def match_live2d(card_path, models_dir, out_path=""):
     return live2d_mod.match_live2d(card_path, models_dir, out_path)
 
 
-#: 便于测试/工具查表：全部校验规则的码（旧 96 条 + 卡 v3 9 条，按执行顺序）
+#: 便于测试/工具查表：全部校验规则的码（旧 96 条 + 卡 v3 9 条 + 语言 4 条，按执行顺序）
 RULE_CODES = rules.ALL_RULE_CODES

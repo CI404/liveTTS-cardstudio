@@ -5,7 +5,7 @@
 
 ## 下载
 
-去 [Releases](../../releases) 拿最新的 `CardStudio-2.1.0-win64.zip`，解压后双击 `CardStudio.exe`。
+去 [Releases](../../releases) 拿最新的 `CardStudio-2.2.0-win64.zip`，解压后双击 `CardStudio.exe`。
 
 **整个文件夹一起拷，别只把 exe 拿出来。** 真正的运行时在同目录的 `_internal\` 里，
 exe 单独存在会启动失败。
@@ -121,6 +121,17 @@ v3 卡里会多出几个文件：`rig.json`（语义骨映射）、`expressions.
 **界面的向导也已经接上 v3**：第 1 步选外观类型（Live2D 模型 / 3D 模型（PMX / glTF）/ 只有语音），
 第 4 步有一个可选的「绑定 Live2D 模型」折叠区（选模型库 → 自动匹配 → 写入 `bindings.json`）。
 不选 3D 或只有语音就走旧的 v2（Live2D 内嵌）路径，行为不变。
+
+## 角色语言校验（v2.2）
+
+语音、人设、台词的**语言对不上**会在打包时拦住，不到手机上才发现。
+
+- `vits/meta.json` 的符号表判语言（权威）：带声调数字的拼音音素 → `zh`；日文 Open JTalk 音素（`ʃ ʧ ʦ ɯ ɹ ə ɥ ⁼ ʰ` 等）→ `ja`；其余 → `other`
+- `persona.txt` / `lines.json` 的文本也判一次（假名多 → ja；几乎无假名且汉字多 → zh）
+- 一致才出卡；不一致报 `E8101`（文案带 `voice=ja persona=zh` 这种详情）
+- 显式 `manifest.language` 与语音冲突 → `E8103`；值非法 → `E8104`；语音判定不出 → `W8102`（按 other 放行）
+- v3 卡会写：`manifest.language`（顶层）与 `report.json.language = {voice, persona, lines, consistent}`
+- 向导第 4 步会显示一行 `语言：…`（不一致时变红）
 
 ## 命令行
 

@@ -84,6 +84,7 @@ def validate_path(
     live2d_hint=None,
     manifest_obj=None,
     extra_files=None,
+    language=None,
 ):
     """校验一个 .lcard 或素材目录，返回 ValidationReport dict。
 
@@ -103,6 +104,8 @@ def validate_path(
         写盘的 manifest 校验源目录，避免「候选 manifest 与产物不一致」）。
     :param extra_files: 仅素材目录模式：卡内虚拟路径 → 磁盘真实路径
         （PMX 贴图重排进 ``pmx/`` 的预演，见 :mod:`core.pmxlayout`）。
+    :param language: 仅素材目录模式：显式声明候选 manifest 的 ``language``
+        （``ja`` / ``zh`` / ``other``）；缺省按 ``vits/meta.json`` 推断。
     """
     try:
         path = os.fspath(path)
@@ -123,6 +126,7 @@ def validate_path(
             live2d_hint=live2d_hint,
             manifest_obj=manifest_obj,
             extra_files=extra_files,
+            language=language,
         )
     return _validate_lcard(path, existing_ids=existing_ids, require_identity=require_identity)
 
@@ -177,7 +181,7 @@ def _validate_lcard(path, existing_ids=None, require_identity=True):
         issues = _run_rules(ctx)
         parsable = _compute_parsable(ctx, issues)
         normalized = ctx.normalized if parsable else None
-        return _report(issues, parsable, normalized)
+        return _report(issues, parsable, normalized, rules.language_report(ctx))
     finally:
         source.close()
 
@@ -245,6 +249,7 @@ def _validate_dir(
     live2d_hint=None,
     manifest_obj=None,
     extra_files=None,
+    language=None,
 ):
     root = Path(path)
     if not os.path.isdir(path):
@@ -252,7 +257,12 @@ def _validate_dir(
     if manifest_obj is None:
         try:
             info = manifest.build_manifest_info(
-                str(root), meta, fmt=fmt, pmx=pmx, live2d_hint=live2d_hint
+                str(root),
+                meta,
+                fmt=fmt,
+                pmx=pmx,
+                live2d_hint=live2d_hint,
+                language=language,
             )
         except ValueError:
             raise  # format 非法是调用方编程错误
@@ -279,7 +289,7 @@ def _validate_dir(
     issues = _run_rules(ctx)
     parsable = not source.error
     normalized = ctx.normalized if parsable else None
-    report = _report(issues, parsable, normalized)
+    report = _report(issues, parsable, normalized, rules.language_report(ctx))
     return report
 
 
@@ -291,7 +301,17 @@ def _validate_dir(
 #: 依赖 ``contents`` 对象的阶段；manifest 里 contents 缺失/不是对象时整段跳过
 #: （E2009 已经是这个缺陷的唯一报告码，避免后续内容规则刷屏）
 _CONTENT_PHASES = frozenset(
-    ("manifest-paths", "avatar", "voice", "meta", "declarations", "lines", "layout", "v3")
+    (
+        "manifest-paths",
+        "avatar",
+        "voice",
+        "meta",
+        "declarations",
+        "lines",
+        "layout",
+        "v3",
+        "language",
+    )
 )
 
 
@@ -324,15 +344,19 @@ _STRUCTURE_BLOCKING_CODES = frozenset(("E2001", "E2002", "E2003", "E2004", "E200
 _ALWAYS_PHASES = frozenset(("metadata", "target"))
 
 
-def _report(issues, parsable, normalized):
+def _report(issues, parsable, normalized, language_block=None):
     ok = not any(item.get("level") == LEVEL_ERROR for item in issues)
-    return {
+    report = {
         "ok": ok,
         "parsable": bool(parsable),
         "importable": bool(parsable) and ok,
         "issues": issues,
         "normalized_manifest": normalized,
     }
+    # CardStudio 2.2：v3 卡带可选键 "language"（含 declared）；v1/v2 报告形状不变。
+    if language_block is not None:
+        report["language"] = language_block
+    return report
 
 
 def _compute_parsable(ctx, issues):

@@ -7,6 +7,7 @@
     python cli.py pack <src> -o out.lcard [--id X] [--name Y] [--subtitle Z]
                               [--author W] [--view-hint bust|full]
                               [--format auto|2|3] [--pmx <pmx>] [--hint-from <live2d 模型目录>]
+                              [--language ja|zh|other]
                               [--json]
     python cli.py unpack <lcard> -d <dir> [--json]
     python cli.py inspect <lcard> [--json]
@@ -16,6 +17,8 @@
 ``pack --format``：``auto``（默认，有 pmx/gltf/image 内容写 v3、只有 live2d 内容写 v2）、
 ``2``、``3``。``--pmx`` 指定 PMX（相对素材目录或绝对路径；缺省自动找 ``*.pmx``）。
 ``--hint-from`` 从 Live2D 模型目录算 ``live2dHint`` 写进卡（需要 live2dkit）。
+``--language`` 显式声明 v3 manifest 的 ``language``（显式声明；缺省按 ``vits/meta.json``
+符号表推断；与推断冲突时 E8103 拒绝出卡）。
 ``match-live2d`` 调 live2dkit 匹配卡 ↔ 模型库并写 bindings.json（live2dkit 未合入时
 打印明确错误并以退出码 2 退出）。
 
@@ -109,6 +112,17 @@ def _print_report(report):
         "是" if report.get("importable") else "否",
     ))
     _print_issues(report.get("issues") or [])
+    language = report.get("language")
+    if isinstance(language, dict):
+        print(
+            "  语言：voice=%s persona=%s lines=%s consistent=%s"
+            % (
+                language.get("voice"),
+                language.get("persona"),
+                language.get("lines"),
+                language.get("consistent"),
+            )
+        )
     normalized = report.get("normalized_manifest")
     if normalized:
         contents = normalized.get("contents") or {}
@@ -279,6 +293,7 @@ def cmd_pack(args):
         fmt=args.format,
         pmx=pmx_arg,
         live2d_hint=hint,
+        language=args.language or None,
     )
     if args.json:
         _print_json(result)
@@ -443,6 +458,12 @@ def build_parser():
         dest="hint_from",
         default="",
         help="Live2D 模型目录：算出 live2dHint 写进卡（需要 live2dkit）",
+    )
+    p_pack.add_argument(
+        "--language",
+        choices=("ja", "zh", "other"),
+        default="",
+        help="显式声明 v3 manifest.language（缺省按 vits/meta.json 符号表推断）",
     )
     p_pack.add_argument("--json", action="store_true", help="输出原始结果 JSON")
     p_pack.set_defaults(func=cmd_pack)

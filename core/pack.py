@@ -33,6 +33,7 @@ import tempfile
 
 from . import constants
 from . import container
+from . import language as language_mod
 from . import manifest as manifest_mod
 from . import pmxlayout
 from . import report as report_mod
@@ -390,6 +391,7 @@ def pack(
     fmt=None,
     pmx=None,
     live2d_hint=None,
+    language=None,
 ):
     """把素材目录打包成 .lcard。
 
@@ -403,6 +405,8 @@ def pack(
     :param fmt: ``"auto"`` / ``"2"`` / ``"3"``；缺省取 ``meta["format"]``，再缺省 auto。
     :param pmx: PMX 路径（相对素材目录或绝对路径）；缺省自动扫描素材目录 ``*.pmx``。
     :param live2d_hint: ``contents.live2dHint`` dict（CLI 由 ``--hint-from`` 算出）。
+    :param language: 显式声明 v3 的 ``manifest.language``（``ja`` / ``zh`` / ``other``）；
+        缺省按 ``vits/meta.json`` 符号表推断。与语音推断冲突时 E8103 会拒绝出卡。
     :return: ``{"ok", "out_path", "bytes", "entries", "report", "source_report",
         "error", "report_json", "manifest_version", "cancelled"?}``。
 
@@ -427,7 +431,12 @@ def pack(
     # -- 1. 候选 manifest + PMX 布局（校验源目录前就要定稿，避免两份 manifest 不一致）
     try:
         info = manifest_mod.build_manifest_info(
-            src_dir, meta, fmt=fmt_value, pmx=pmx, live2d_hint=live2d_hint
+            src_dir,
+            meta,
+            fmt=fmt_value,
+            pmx=pmx,
+            live2d_hint=live2d_hint,
+            language=language,
         )
     except OSError as exc:
         return _failure(_failed_report(), error_code="E7005", detail=str(exc))
@@ -448,6 +457,11 @@ def pack(
         manifest_obj=manifest_obj,
         extra_files=extra_files or None,
     )
+
+    # -- 3.5 report.json 的 language 段（与产物 validate 的语言判定同源） ----------
+    if report_obj is not None and isinstance(source_report.get("language"), dict):
+        report_obj["language"] = language_mod.report_language(source_report["language"])
+        generated[constants.REPORT_FILE] = report_mod.dump_json(report_obj)
 
     # -- 4. 输出路径自检（E7004）---------------------------------------------
     if _output_path_problem(src_dir, out_path):
