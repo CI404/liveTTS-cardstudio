@@ -217,15 +217,18 @@ class SampleCardTests(unittest.TestCase):
 
     def test_errors_table_is_complete(self):
         errors.verify_table()
-        self.assertEqual(len(errors.ERROR_CODES), 59)
-        self.assertEqual(len(errors.WARNING_CODES), 25)
-        self.assertEqual(len(errors.INFO_CODES), 12)
-        self.assertEqual(len(errors.SPEC_CODES), 96)
+        # 旧 96 条 SPEC 码不动；CardStudio 2.0 追加卡 v3 的 9 条
+        self.assertEqual(len(errors.LEGACY_SPEC_CODES), 96, "旧 96 条校验码不得增减")
+        self.assertEqual(len(errors.V3_CODES), 9, "v3 追加 9 条（E8001–E8006 / W8001–W8002 / I8001）")
+        self.assertEqual(len(errors.ERROR_CODES), 65)
+        self.assertEqual(len(errors.WARNING_CODES), 27)
+        self.assertEqual(len(errors.INFO_CODES), 13)
+        self.assertEqual(len(errors.SPEC_CODES), 105)
         self.assertEqual(len(errors.PACK_CODES), 5)
 
     def test_rule_table_is_complete(self):
-        self.assertEqual(len(rules.RULE_FUNCTIONS), 96, "规则函数应为 96 个")
-        self.assertEqual(len(set(rules.ALL_RULE_CODES)), 96, "规则码不得重复")
+        self.assertEqual(len(rules.RULE_FUNCTIONS), 105, "规则函数应为 105 个（旧 96 + v3 9）")
+        self.assertEqual(len(set(rules.ALL_RULE_CODES)), 105, "规则码不得重复")
         self.assertEqual(set(rules.ALL_RULE_CODES), set(errors.SPEC_CODES), "码表与函数必须一一对应")
 
 

@@ -72,7 +72,19 @@ def _resolve_mode(path, mode):
     return mode
 
 
-def validate_path(path, mode="auto", meta=None, target_dir=None, require_identity=None):
+def validate_path(
+    path,
+    mode="auto",
+    meta=None,
+    target_dir=None,
+    require_identity=None,
+    *,
+    fmt=None,
+    pmx=None,
+    live2d_hint=None,
+    manifest_obj=None,
+    extra_files=None,
+):
     """校验一个 .lcard 或素材目录，返回 ValidationReport dict。
 
     :param path: 文件或目录路径。
@@ -84,6 +96,13 @@ def validate_path(path, mode="auto", meta=None, target_dir=None, require_identit
         （.lcard 模式恒为 True；素材目录模式只在传了 ``meta`` 时为 True）。
         目录名只是占位，用户还能在 GUI 里改，所以纯目录预检不因目录名报 E2006；
         ``pack()`` 内部强制 True，非法 id 一定打不出来。
+    :param fmt: 仅素材目录模式：``"auto"`` / ``"2"`` / ``"3"``（卡 v3，缺省 auto）。
+    :param pmx: 仅素材目录模式：PMX 路径（相对素材目录或绝对路径）。
+    :param live2d_hint: 仅素材目录模式：写进 ``contents.live2dHint`` 的 hint dict。
+    :param manifest_obj: 仅素材目录模式：直接指定候选 manifest（``pack()`` 用最终
+        写盘的 manifest 校验源目录，避免「候选 manifest 与产物不一致」）。
+    :param extra_files: 仅素材目录模式：卡内虚拟路径 → 磁盘真实路径
+        （PMX 贴图重排进 ``pmx/`` 的预演，见 :mod:`core.pmxlayout`）。
     """
     try:
         path = os.fspath(path)
@@ -99,6 +118,11 @@ def validate_path(path, mode="auto", meta=None, target_dir=None, require_identit
             meta=meta,
             existing_ids=existing_ids,
             require_identity=require_identity,
+            fmt=fmt,
+            pmx=pmx,
+            live2d_hint=live2d_hint,
+            manifest_obj=manifest_obj,
+            extra_files=extra_files,
         )
     return _validate_lcard(path, existing_ids=existing_ids, require_identity=require_identity)
 
@@ -211,12 +235,33 @@ def _dir_aliases(root):
     return aliases
 
 
-def _validate_dir(path, meta=None, existing_ids=None, require_identity=True):
+def _validate_dir(
+    path,
+    meta=None,
+    existing_ids=None,
+    require_identity=True,
+    fmt=None,
+    pmx=None,
+    live2d_hint=None,
+    manifest_obj=None,
+    extra_files=None,
+):
     root = Path(path)
     if not os.path.isdir(path):
         return failed_report("E1001", detail="素材目录不存在：%s" % path)
+    if manifest_obj is None:
+        try:
+            info = manifest.build_manifest_info(
+                str(root), meta, fmt=fmt, pmx=pmx, live2d_hint=live2d_hint
+            )
+        except ValueError:
+            raise  # format 非法是调用方编程错误
+        except Exception as exc:  # build_manifest 是防御性的，这里只是兜底
+            return failed_report("E1001", detail="生成 manifest 失败：%s" % exc)
+        manifest_obj = info["manifest"]
+        extra_files = info.get("extra_files") or None
     try:
-        source = container.DirSource(root, aliases=_dir_aliases(root))
+        source = container.DirSource(root, aliases=_dir_aliases(root), extra_files=extra_files)
     except OSError as exc:
         return failed_report("E1001", detail="读取素材目录失败：%s" % exc)
 
@@ -227,13 +272,9 @@ def _validate_dir(path, meta=None, existing_ids=None, require_identity=True):
         existing_ids=existing_ids,
         identity_required=bool(require_identity),
     )
-    try:
-        candidate = manifest.build_manifest(str(root), meta)
-    except Exception as exc:  # build_manifest 是防御性的，这里只是兜底
-        return failed_report("E1001", detail="生成 manifest 失败：%s" % exc)
-    ctx.manifest = candidate
-    ctx.manifest_bytes = manifest.dumps(candidate)
-    ctx.normalized = manifest.normalize(candidate)
+    ctx.manifest = manifest_obj
+    ctx.manifest_bytes = manifest.dumps(manifest_obj)
+    ctx.normalized = manifest.normalize(manifest_obj)
 
     issues = _run_rules(ctx)
     parsable = not source.error
@@ -250,7 +291,7 @@ def _validate_dir(path, meta=None, existing_ids=None, require_identity=True):
 #: 依赖 ``contents`` 对象的阶段；manifest 里 contents 缺失/不是对象时整段跳过
 #: （E2009 已经是这个缺陷的唯一报告码，避免后续内容规则刷屏）
 _CONTENT_PHASES = frozenset(
-    ("manifest-paths", "avatar", "voice", "meta", "declarations", "lines", "layout")
+    ("manifest-paths", "avatar", "voice", "meta", "declarations", "lines", "layout", "v3")
 )
 
 

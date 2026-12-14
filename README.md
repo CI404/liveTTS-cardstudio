@@ -5,7 +5,7 @@
 
 ## 下载
 
-去 [Releases](../../releases) 拿最新的 `CardStudio-1.1.0-win64.zip`，解压后双击 `CardStudio.exe`。
+去 [Releases](../../releases) 拿最新的 `CardStudio-2.0.0-win64.zip`，解压后双击 `CardStudio.exe`。
 
 **整个文件夹一起拷，别只把 exe 拿出来。** 真正的运行时在同目录的 `_internal\` 里，
 exe 单独存在会启动失败。
@@ -101,6 +101,25 @@ Live2D 只支持 `.model3.json` 这一套（`.moc3` + 贴图 + 动作 + 物理�
 
 目录名是 `com.livetts.app`，不是 `LiveTTS`。首次启动 App 时会由系统分配并创建这个目录。
 
+## v3 卡与 3D 外观（2.0.0 新增）
+
+2.0.0 起也能打 **v3 卡**：外观不再内嵌 Live2D，而是 `contents.anim`（支持 `pmx` / `gltf` / `image`）。
+Live2D 模型由用户自己在 App 里导入，卡片用 `live2dHint` 指向它。
+
+```powershell
+# 打一张 v3 卡（PMX）
+python cli.py pack 素材目录 -o 出卡.lcard --format 3 --pmx pmx\model.pmx --id mycard --name 我的卡
+
+# 把卡片和用户的 Live2D 模型库做匹配，写出 bindings.json
+python cli.py match-live2d --card 出卡.lcard --models Live2D库目录 --out bindings.json
+```
+
+v3 卡里会多出几个文件：`rig.json`（语义骨映射）、`expressions.json`（语义表情组）、
+`materials.json`（材质/透明度/默认隐藏）、`idle.json`（烘焙待机）和 `report.json`（打包自证）。
+**PMX 的贴图文件名允许中文**（v2 的 Live2D 卡仍要求 ASCII）。
+
+界面这一版还是走 v2 流程，v3 需要命令行。
+
 ## 命令行
 
 不想开界面时也能用（需要本机有 Python）:
@@ -167,6 +186,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build_exe.ps1
 - 不转换模型。`.pth → .ms` 是另一条链路，本工具只接受已经转好的文件。
 - 系统对话框（选文件夹、另存为、关于）由 Windows 绘制，深色主题盖不到它们。
 - 不支持批量，一次一张卡。
+- v3 卡（PMX/glTF/image、Live2D 匹配、烘焙文件）目前只能用命令行，向导界面还没接。
 - **语音模型不会被真正验证**。程序只检查 `text2dur.ms` / `mel2wav.ms` 是否存在、是不是 0 字节，不会去解析 MindSpore Lite 格式。换句话说，把一个无关文件改名成 `.ms` 也能打包成功，要到手机上才会暴露。所以语音包请务必用 `converter/` 转出来，别手改名。
 - 界面截图里的标题栏可能是浅色的 —— 那是截图工具的限制，真实桌面是深色。
 

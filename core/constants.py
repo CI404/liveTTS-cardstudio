@@ -10,10 +10,16 @@ SPEC 未列入但实现必需的派生常量统一放在文件后半段，并注
 # 版本（SPEC §2.1、§2.3、§7.1）
 # ---------------------------------------------------------------------------
 
-#: 支持读入的 manifest 版本
-SUPPORTED_FORMAT_VERSIONS = (1, 2)
-#: 打包器唯一输出形态
-WRITE_FORMAT_VERSION = 2
+#: 支持读入的 manifest 版本（v1 旧格式 / v2 avatar / v3 卡，PACKER_HANDOFF §12.2）
+SUPPORTED_FORMAT_VERSIONS = (1, 2, 3)
+#: 打包器默认输出形态（v3；PACKER_ALIGN_v3 D1/D4）
+WRITE_FORMAT_VERSION = 3
+#: 仍可写入的 v2 形态：GUI 本轮不改，Live2D 卡继续走 v2；``--format 2`` 可强制回退
+V2_FORMAT_VERSION = 2
+#: ``--format`` 可选的强制写入版本
+WRITABLE_FORMAT_VERSIONS = (2, 3)
+#: ``--format`` 的 auto 取值（按素材内容自动选 v2 / v3）
+FORMAT_AUTO = "auto"
 #: ``format`` 字段唯一合法值
 FORMAT_VALUE = "lcard"
 
@@ -103,7 +109,12 @@ ZIP_METHOD_DEFLATE = 8
 ZIP_METHOD_STORE = 0
 ZIP_ALLOWED_METHODS = (ZIP_METHOD_STORE, ZIP_METHOD_DEFLATE)
 ZIP_ALLOW_ZIP64 = False
+#: 条目名编码：v2 Live2D 卡仍要求纯 ASCII（model3.json 按文件名引用贴图/动作，
+#: 改名必须递归重写引用）；v3 卡（anim.type 为 pmx/gltf/image）按
+#: PACKER_HANDOFF §1「允许中文名」走 UTF-8，见下面的 ZIP_NAME_CHARSET_V3。
 ZIP_NAME_CHARSET = "ascii"
+#: v3 卡（contents.anim.type 为 pmx/gltf/image）的条目名编码（HANDOFF §1）
+ZIP_NAME_CHARSET_V3 = "utf-8"
 ZIP_FORWARD_SLASH_ONLY = True
 ZIP_DIRECTORY_ENTRIES = False
 ZIP_COMPRESS_LEVEL = 6
@@ -131,7 +142,138 @@ MANIFEST_KNOWN_KEYS = (
     "checks",
     "minAppVersion",
 )
-CONTENTS_KNOWN_KEYS = ("avatar", "live2d", "voice", "vits", "persona", "lines")
+CONTENTS_KNOWN_KEYS = (
+    "avatar",
+    "live2d",
+    "voice",
+    "vits",
+    "persona",
+    "lines",
+    # v3（PACKER_HANDOFF §12.2）
+    "anim",
+    "live2dHint",
+)
+
+# ---------------------------------------------------------------------------
+# 卡 v3（PACKER_HANDOFF §1 / §2 / §7 / §11 / §12.2）
+# ---------------------------------------------------------------------------
+
+#: 允许的动画类型；``live2d`` 被明确禁止（E8001：Live2D 模型由用户单独导入）
+ANIM_TYPES = ("pmx", "gltf", "image")
+ANIM_TYPE_LIVE2D = "live2d"
+#: 打包器把 PMX 及其贴图放进卡内的固定目录（§1）
+PMX_SUFFIX = ".pmx"
+GLTF_SUFFIXES = (".gltf", ".glb")
+PMX_DIR = "pmx"
+PMX_MOTION_DIR = "motion"
+#: ``contents.anim`` 里的路径字段（model 由 E8003 负责，其余由 E8006 负责）
+ANIM_PATH_FIELDS = ("model", "motion", "idle", "rig", "expressions", "materials", "idleBaked")
+ANIM_AUX_PATH_FIELDS = ("motion", "idle", "rig", "expressions", "materials", "idleBaked")
+ANIM_KNOWN_KEYS = (
+    "type",
+    "model",
+    "motion",
+    "idle",
+    "rig",
+    "expressions",
+    "materials",
+    "idleBaked",
+    "expressionsMap",
+    "hide",
+)
+
+#: 打包器生成并写进卡根目录的四个烘焙文件（§3–§6）
+RIG_FILE = "rig.json"
+EXPRESSIONS_FILE = "expressions.json"
+MATERIALS_FILE = "materials.json"
+IDLE_FILE = "idle.json"
+#: 四个烘焙文件：(``pmxkit.analyze()`` 的键, ``manifest.contents.anim`` 的字段名, 卡内文件名)
+BAKE_FILES = (
+    ("rig", "rig", RIG_FILE),
+    ("expressions", "expressions", EXPRESSIONS_FILE),
+    ("materials", "materials", MATERIALS_FILE),
+    ("idle", "idleBaked", IDLE_FILE),
+)
+#: 卡生成物：打包时重新生成，源目录里同名的旧文件不直接复制
+GENERATED_CARD_FILES = (
+    "manifest.json",
+    "report.json",
+    RIG_FILE,
+    EXPRESSIONS_FILE,
+    MATERIALS_FILE,
+    IDLE_FILE,
+)
+
+#: v3 必需文件：打包自证（§7）
+REPORT_FILE = "report.json"
+REPORT_VERSION = 1
+#: E8005 检查的 7 个关键字段
+REPORT_REQUIRED_KEYS = (
+    "version",
+    "source",
+    "counts",
+    "textures",
+    "coverage",
+    "warnings",
+    "errors",
+)
+#: 必须是 JSON 对象的子块 / 必须是数组的子块
+REPORT_DICT_KEYS = ("source", "counts", "textures", "coverage")
+REPORT_LIST_KEYS = ("warnings", "errors")
+#: 可选附加字段：是否存在 SDEF 权重顶点（HANDOFF §9「保留原数据，标 sdef:true」）
+#: 不是必需字段（旧 report.json 没有也算合法，按 false 处理）
+REPORT_SDEF_KEY = "sdef"
+#: 打包器补齐的最小形状（pmxkit 缺失 / 缺子字段时兜底）
+REPORT_COUNT_KEYS = (
+    "vertices",
+    "triangles",
+    "materials",
+    "bones",
+    "morphs",
+    "rigidBodies",
+    "joints",
+)
+REPORT_TEXTURE_KEYS = (
+    "used",
+    "loaded",
+    "missing",
+    "converted",
+    "bytesBefore",
+    "bytesAfter",
+    "bytesDecoded",
+    "oversize",
+)
+REPORT_TEXTURE_LIST_KEYS = ("missing", "oversize")
+REPORT_COVERAGE_KEYS = ("keyBones", "blink", "mouth", "blush")
+
+#: 贴图预算（§11.1 单张最长边 / §11.2 解码后总量）
+TEXTURE_BUDGET_BYTES = 128 * 1024 * 1024
+TEXTURE_MAX_SIDE = 2048
+#: W8002 扫描（纯标准库读文件头）的图片后缀
+TEXTURE_IMAGE_SUFFIXES = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".tga",
+    ".bmp",
+    ".gif",
+    ".webp",
+    ".dds",
+)
+
+#: 关键骨语义（取自自研引擎 mmd-standard.js 的 KEY_SEMANTICS，覆盖率闸门只认这 6 个）
+KEY_BONE_SEMANTICS = ("center", "upperBody", "neck", "head", "arm.L", "arm.R")
+
+#: live2dHint 元信息（§12.2；params/paramSource 是 live2dkit 的可选扩展，用于 Jaccard 指纹）
+LIVE2D_HINT_KEYS = (
+    "names",
+    "motionGroups",
+    "paramSig",
+    "textureCount",
+    "preferredModelId",
+    "params",
+    "paramSource",
+)
 
 #: 建议卡名长度上限（W2001）
 NAME_MAX_RECOMMENDED = 40
@@ -158,9 +300,23 @@ URL_SCHEME_PATTERN = r"^[A-Za-z][A-Za-z0-9+.\-]*:"
 
 # ---------------------------------------------------------------------------
 # 错误码统计（同一码不得改号或改语义，SPEC §9.1）
+#
+# 旧 101 码（96 条 SPEC 校验码 + 5 条 E7xxx 打包码）原样保留；
+# v3 追加 9 条（E8001–E8006 / W8001–W8002 / I8001）。
 # ---------------------------------------------------------------------------
 
-EXPECTED_ERROR_COUNT = 59
-EXPECTED_WARNING_COUNT = 25
-EXPECTED_INFO_COUNT = 12
-EXPECTED_TOTAL_RULE_COUNT = 96
+#: 旧 96 条校验码（59 error / 25 warning / 12 info）—— 不得变动
+LEGACY_ERROR_COUNT = 59
+LEGACY_WARNING_COUNT = 25
+LEGACY_INFO_COUNT = 12
+LEGACY_TOTAL_RULE_COUNT = 96
+#: v3 追加码（E8001–E8006 / W8001–W8002 / I8001）
+V3_ERROR_COUNT = 6
+V3_WARNING_COUNT = 2
+V3_INFO_COUNT = 1
+V3_TOTAL_RULE_COUNT = 9
+#: 当前全部校验码（旧 96 + v3 追加 9）
+EXPECTED_ERROR_COUNT = LEGACY_ERROR_COUNT + V3_ERROR_COUNT
+EXPECTED_WARNING_COUNT = LEGACY_WARNING_COUNT + V3_WARNING_COUNT
+EXPECTED_INFO_COUNT = LEGACY_INFO_COUNT + V3_INFO_COUNT
+EXPECTED_TOTAL_RULE_COUNT = LEGACY_TOTAL_RULE_COUNT + V3_TOTAL_RULE_COUNT

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""96 个校验码的中文 message / hint 映射表。
+"""校验码的中文 message / hint 映射表。
 
 文案来源与拆分原则（SPEC 9.1：码是稳定 API，新增只能追加，不得改号或改语义）：
 
@@ -11,6 +11,10 @@
   W / I 段在 §9.2 没有 hint，取 §6.2 / §6.3「依据」列的可操作建议，或留空。
 
 ``message`` 里的 ``{xxx}`` 是占位符，由 :func:`issue` 用规则函数传入的字段格式化。
+
+旧 96 条 SPEC 校验码 + 5 条 E7xxx 打包码（共 101 条）是稳定接口，原样保留；
+CardStudio 2.0 的卡 v3 校验追加 9 条（E8001–E8006 / W8001–W8002 / I8001），
+统一放在 ``_V3_*_MESSAGES`` 表里。
 """
 
 from dataclasses import dataclass
@@ -95,10 +99,10 @@ _ERROR_MESSAGES = {
     ),
     "E2003": (
         "manifest 缺少合法的 version",
-        "写整数 `2`",
+        "写整数 `3`（v2 卡仍可正常读取）",
     ),
     "E2004": (
-        "这张卡需要更新的 App（格式 v{value}，本机支持到 v2）",
+        "这张卡需要更新的 App（格式 v{value}，本机支持到 v3）",
         "升级 App，或让作者导出 v2",
     ),
     "E2005": (
@@ -449,6 +453,59 @@ _INFO_MESSAGES = {
     ),
 }
 
+# ---------------------------------------------------------------------------
+# 卡 v3 校验（PACKER_HANDOFF §11 / §12.2；CardStudio 2.0 追加）
+#
+# 只追加不改旧码：E8001–E8006 结构/路径/自证，W8001–W8002 贴图预算，I8001 绑定提示。
+# ---------------------------------------------------------------------------
+
+_V3_ERROR_MESSAGES = {
+    "E8001": (
+        "contents.anim.type 不能是 live2d：live2d 模型请由用户单独导入，卡片不再内嵌",
+        "从卡里移除 Live2D 模型；改用 live2dHint 让 App 绑定用户自备的模型",
+    ),
+    "E8002": (
+        "contents.anim.type 不合法：{type}（只允许 pmx / gltf / image）",
+        "把 contents.anim.type 改成 pmx / gltf / image",
+    ),
+    "E8003": (
+        "contents.anim.model 指向的文件在卡里不存在：{model}",
+        "确认文件在卡内路径与 manifest 一致（大小写敏感，反斜杠改 `/`）；用 CardStudio 2.0+ 重新打包",
+    ),
+    "E8004": (
+        "v3 卡缺少 report.json（打包自证文件）",
+        "用 CardStudio 2.0+ 重新打包；v3 卡必须带 report.json",
+    ),
+    "E8005": (
+        "report.json 不是合法 JSON 或缺关键字段：{detail}",
+        "用 CardStudio 2.0+ 重新打包生成 report.json"
+        "（字段：version/source/counts/textures/coverage/warnings/errors）",
+    ),
+    "E8006": (
+        "contents.anim.{field} 声明的文件在卡里不存在：{path}",
+        "补齐缺失的烘焙/动作文件，或用 CardStudio 2.0+ 重新打包",
+    ),
+}
+
+_V3_WARNING_MESSAGES = {
+    "W8001": (
+        "report.json 的 textures.bytesDecoded = {mb} MB，超过 128 MB 贴图预算"
+        "（运行时会被迫降采样，低端机可能丢贴图）",
+        "把贴图最长边缩到 2048 以内（推荐 1024）后重新打包",
+    ),
+    "W8002": (
+        "贴图最长边超过 2048：{path}（{w}×{h}），WebGL 可能传不上去（材质变黑）",
+        "把贴图缩到最长边 ≤ 2048（推荐 ≤ 1024）后重新打包",
+    ),
+}
+
+_V3_INFO_MESSAGES = {
+    "I8001": (
+        "v3 卡没有 live2dHint（纯语音 / 3D 卡，App 不会提示绑定 Live2D）",
+        "需要绑定 Live2D 时用 `pack --hint-from <Live2D 模型目录>` 重新打包",
+    ),
+}
+
 
 # ---------------------------------------------------------------------------
 # 打包 / 写盘阶段（E7xxx，SPEC §6 之外的运行时错误组）
@@ -463,10 +520,11 @@ _PACK_MESSAGES = {
         "检查磁盘剩余空间与输出目录权限；关闭占用该文件的程序后重试",
     ),
     "E7002": (
-        "源文件名含非 ASCII 字符：{name}（压缩包条目名必须是 ASCII）",
-        "把该文件/目录改成英文或数字后重试。这是错误而不是警告：Live2D 的 model3.json "
-        "按文件名引用贴图/动作，改名必须递归重写引用；本版不做自动改名，宁可明确报错，"
-        "也不静默产出外观坏掉的卡。「自动改名 + 重写引用」是 P2 待办，当前未实现。",
+        "源文件名含非 ASCII 字符：{name}（v2 Live2D 卡的压缩包条目名必须是 ASCII）",
+        "v2 Live2D 卡把该文件/目录改成英文或数字后重试：Live2D 的 model3.json 按文件名"
+        "引用贴图/动作，改名必须递归重写引用；本版不做自动改名，宁可明确报错，也不静默"
+        "产出外观坏掉的卡。v3 卡（contents.anim.type 为 pmx/gltf/image）允许中文条目名，"
+        "PMX/glTF 内按原始引用逐字节写入即可，不需要改名。",
     ),
     "E7003": (
         "单文件或总解压体积超过 4 GB（本格式不使用 zip64）",
@@ -489,6 +547,9 @@ def _build_table():
         (LEVEL_ERROR, _ERROR_MESSAGES),
         (LEVEL_WARNING, _WARNING_MESSAGES),
         (LEVEL_INFO, _INFO_MESSAGES),
+        (LEVEL_ERROR, _V3_ERROR_MESSAGES),
+        (LEVEL_WARNING, _V3_WARNING_MESSAGES),
+        (LEVEL_INFO, _V3_INFO_MESSAGES),
         (LEVEL_ERROR, _PACK_MESSAGES),
     ):
         for code, (message, hint) in mapping.items():
@@ -496,16 +557,24 @@ def _build_table():
     return table
 
 
-#: 全部码（96 条校验码 + 5 条打包码），``code -> ErrorDef``
+#: 全部码（旧 96 + v3 追加 9 + 5 条打包码），``code -> ErrorDef``
 ERRORS = _build_table()
 
 #: 按码段排序的全部码
 ALL_CODES = tuple(sorted(ERRORS))
-#: SPEC §6 的 96 条校验码
-SPEC_CODES = tuple(sorted(_ERROR_MESSAGES) + sorted(_WARNING_MESSAGES) + sorted(_INFO_MESSAGES))
-ERROR_CODES = tuple(sorted(_ERROR_MESSAGES))
-WARNING_CODES = tuple(sorted(_WARNING_MESSAGES))
-INFO_CODES = tuple(sorted(_INFO_MESSAGES))
+#: 旧 SPEC §6 的 96 条校验码（稳定，不得增减）
+LEGACY_SPEC_CODES = tuple(
+    sorted(_ERROR_MESSAGES) + sorted(_WARNING_MESSAGES) + sorted(_INFO_MESSAGES)
+)
+#: v3 追加的 9 条校验码
+V3_CODES = tuple(
+    sorted(_V3_ERROR_MESSAGES) + sorted(_V3_WARNING_MESSAGES) + sorted(_V3_INFO_MESSAGES)
+)
+#: validate() 会产出的全部校验码（旧 96 + v3 9）
+SPEC_CODES = tuple(sorted(LEGACY_SPEC_CODES + V3_CODES))
+ERROR_CODES = tuple(sorted(_ERROR_MESSAGES) + sorted(_V3_ERROR_MESSAGES))
+WARNING_CODES = tuple(sorted(_WARNING_MESSAGES) + sorted(_V3_WARNING_MESSAGES))
+INFO_CODES = tuple(sorted(_INFO_MESSAGES) + sorted(_V3_INFO_MESSAGES))
 #: 打包阶段错误（E7xxx）
 PACK_CODES = tuple(sorted(_PACK_MESSAGES))
 #: 任何 E 段错误码（validate 用来判定 ok/importable）
@@ -555,15 +624,25 @@ def default_message(code):
 
 
 def verify_table():
-    """自检码表：数量 59/25/12、打包码 5 条、码段与级别一致。
+    """自检码表：旧 59/25/12 + v3 6/2/1、打包码 5 条、码段与级别一致。
 
     返回 ``None``；发现问题抛 ``AssertionError``（这是实现自检，不是用户输入）。
     """
-    assert len(ERROR_CODES) == 59, "error 码应为 59 条，实际 %d" % len(ERROR_CODES)
-    assert len(WARNING_CODES) == 25, "warning 码应为 25 条，实际 %d" % len(WARNING_CODES)
-    assert len(INFO_CODES) == 12, "info 码应为 12 条，实际 %d" % len(INFO_CODES)
-    assert len(SPEC_CODES) == 96, "总码数应为 96，实际 %d" % len(SPEC_CODES)
+    assert len(_ERROR_MESSAGES) == 59, "旧 error 码应为 59 条，实际 %d" % len(_ERROR_MESSAGES)
+    assert len(_WARNING_MESSAGES) == 25, "旧 warning 码应为 25 条，实际 %d" % len(_WARNING_MESSAGES)
+    assert len(_INFO_MESSAGES) == 12, "旧 info 码应为 12 条，实际 %d" % len(_INFO_MESSAGES)
+    assert len(LEGACY_SPEC_CODES) == 96, "旧总码数应为 96，实际 %d" % len(LEGACY_SPEC_CODES)
+    assert len(_V3_ERROR_MESSAGES) == 6, "v3 error 码应为 6 条，实际 %d" % len(_V3_ERROR_MESSAGES)
+    assert len(_V3_WARNING_MESSAGES) == 2, "v3 warning 码应为 2 条，实际 %d" % len(_V3_WARNING_MESSAGES)
+    assert len(_V3_INFO_MESSAGES) == 1, "v3 info 码应为 1 条，实际 %d" % len(_V3_INFO_MESSAGES)
+    assert len(V3_CODES) == 9, "v3 总码数应为 9，实际 %d" % len(V3_CODES)
+    assert len(ERROR_CODES) == 65, "error 码应为 65 条，实际 %d" % len(ERROR_CODES)
+    assert len(WARNING_CODES) == 27, "warning 码应为 27 条，实际 %d" % len(WARNING_CODES)
+    assert len(INFO_CODES) == 13, "info 码应为 13 条，实际 %d" % len(INFO_CODES)
+    assert len(SPEC_CODES) == 105, "总码数应为 105，实际 %d" % len(SPEC_CODES)
     assert len(PACK_CODES) == 5, "打包码应为 5 条，实际 %d" % len(PACK_CODES)
+    assert len(ALL_CODES) == 110, "全部码应为 110 条，实际 %d" % len(ALL_CODES)
+    assert not (set(LEGACY_SPEC_CODES) & set(V3_CODES)), "旧码与 v3 码不得重叠"
     for code, definition in ERRORS.items():
         expected = {
             "E": LEVEL_ERROR,

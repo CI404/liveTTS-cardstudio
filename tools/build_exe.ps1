@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     Build CardStudio as a double-clickable Windows EXE: onefile + onedir.
@@ -219,6 +219,8 @@ $SamplesDir = Join-Path $Root 'samples'
 $Hidden = @(
     'core.api', 'core.constants', 'core.errors', 'core.rules', 'core.manifest',
     'core.container', 'core.validate', 'core.pack', 'core.unpack',
+    'core.pmxlayout', 'core.report', 'core.live2d',
+    'cli', 'pmxkit', 'live2dkit',
     'gui.mock_core', 'gui.pack_tab', 'gui.inspect_tab', 'gui.issues_view',
     'gui.tasks', 'gui.theme', 'gui.guide'
 )

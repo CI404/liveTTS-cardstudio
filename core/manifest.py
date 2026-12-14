@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""manifest 构建 / 归一化 / 版本转换。
+"""manifest 构建 / 归一化 / 版本转换（v1 / v2 / v3 读取，v2 / v3 写入）。
 
 SPEC 相关章节：
 
@@ -11,6 +11,8 @@ SPEC 相关章节：
 * §5.2 规避布局（打包器唯一输出布局）
 * §7.1 / §7.2 读取矩阵与 v1 → v2 归一化规则
 * §7.3 写 v2 的硬规则
+* PACKER_HANDOFF §12.2 卡 v3：``contents.anim`` / ``contents.live2dHint``
+* PACKER_ALIGN_v3 D1/D4：写 v3（默认）；读继续兼容 v1/v2；Live2D 卡仍写 v2
 
 本模块不抛用户可见异常：所有文件读取失败都退化成「读不到」，
 由 validate.py 的规则给出对应 error/warning。
@@ -22,10 +24,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import constants
+from . import pmxlayout
 
 __all__ = [
     "normalize",
     "build_manifest",
+    "build_manifest_info",
+    "resolve_format",
     "to_write_manifest",
     "dumps",
     "is_valid_id",
@@ -111,26 +116,33 @@ def default_id_from_dir(dir_name):
 
 
 def normalize(raw):
-    """把 v1 或 v2 的 manifest 归一化成 v2 视图（SPEC §2.0、§7.2）。
+    """把 v1 / v2 / v3 的 manifest 归一化到统一视图（SPEC §2.0、§7.2、HANDOFF §12.2）。
 
     返回结构（字段名固定，GUI 可直接展示）::
 
         {
           "format": "lcard",
-          "version": 2,                 # 归一化后的目标版本
-          "source_version": 1 | 2 | None,
+          "version": 2 | 3,             # 归一化后的结构版本：v1/v2 → 2，v3 → 3
+          "source_version": 1 | 2 | 3 | None,
           "id": "...", "name": "...", "subtitle": "...", "author": "...",
           "createdAt": "...",
           "contents": {
             "avatar": {"present": bool, "type": str, "entry": str, "viewHint": str},
             "voice":  {"present": bool, "dir": str, "sampleRate": number},
             "persona": str | None,
-            "lines":   str | None
+            "lines":   str | None,
+            "anim":    {"present", "type", "model", "motion", "idle", "rig",
+                        "expressions", "materials", "idleBaked",
+                        "expressionsMap", "hide"},
+            "live2dHint": {"present", "names", "motionGroups", "paramSig",
+                           "textureCount", "preferredModelId", "params", "paramSource"}
           }
         }
 
     判定顺序（CM:1500-1531）：``avatar`` 存在就只看 ``avatar``，``voice`` 存在
-    就只看 ``voice``，不再回落 ``live2d`` / ``vits``。
+    就只看 ``voice``，不再回落 ``live2d`` / ``vits``。``contents.anim`` /
+    ``contents.live2dHint`` 在 v1/v2 里出现时也照样归一化（运行时 2026-12-12 起
+    的 v2 卡就带 ``contents.anim``；路径一致性校验 E8003 对它们同样生效）。
     """
     raw = _dict(raw)
     contents = _dict(raw.get("contents"))
@@ -183,10 +195,74 @@ def normalize(raw):
             return value
         return None
 
+    # -- v3：contents.anim（pmx / gltf / image；live2d 由 E8001 拒绝） ----------
+    anim = {
+        "present": False,
+        "type": "",
+        "model": "",
+        "motion": "",
+        "idle": "",
+        "rig": "",
+        "expressions": "",
+        "materials": "",
+        "idleBaked": "",
+        "expressionsMap": {},
+        "hide": [],
+    }
+    if "anim" in contents:
+        block = contents.get("anim")
+        anim["present"] = True
+        if isinstance(block, dict):
+            anim["type"] = _text(block.get("type"))
+            for key in ("model", "motion", "idle", "rig", "expressions", "materials", "idleBaked"):
+                anim[key] = _text(block.get(key))
+            mapping = block.get("expressionsMap")
+            if isinstance(mapping, dict):
+                anim["expressionsMap"] = {
+                    key: value
+                    for key, value in mapping.items()
+                    if isinstance(key, str) and isinstance(value, str)
+                }
+            hide = block.get("hide")
+            if isinstance(hide, list):
+                anim["hide"] = [item for item in hide if isinstance(item, str)]
+
+    # -- v3：contents.live2dHint（仅元信息，不含模型文件） ---------------------
+    hint = {
+        "present": False,
+        "names": [],
+        "motionGroups": [],
+        "paramSig": "",
+        "textureCount": 0,
+        "preferredModelId": "",
+        "params": [],
+        "paramSource": "",
+    }
+    if "live2dHint" in contents:
+        block = contents.get("live2dHint")
+        if isinstance(block, dict):
+            hint["present"] = True
+            for key in ("names", "motionGroups", "params"):
+                value = block.get(key)
+                if isinstance(value, list):
+                    hint[key] = [item for item in value if isinstance(item, str)]
+            hint["paramSig"] = _text(block.get("paramSig"))
+            hint["preferredModelId"] = _text(block.get("preferredModelId"))
+            hint["paramSource"] = _text(block.get("paramSource"))
+            count = block.get("textureCount")
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                hint["textureCount"] = count
+
+    source_version = _raw_version(raw)
+    normalized_version = (
+        constants.WRITE_FORMAT_VERSION
+        if (source_version or 0) >= constants.WRITE_FORMAT_VERSION
+        else constants.V2_FORMAT_VERSION
+    )
     return {
         "format": raw.get("format"),
-        "version": constants.WRITE_FORMAT_VERSION,
-        "source_version": _raw_version(raw),
+        "version": normalized_version,
+        "source_version": source_version,
         "id": raw.get("id"),
         "name": raw.get("name"),
         "subtitle": _text(raw.get("subtitle")),
@@ -197,6 +273,8 @@ def normalize(raw):
             "voice": voice,
             "persona": _relpath_field("persona"),
             "lines": _relpath_field("lines"),
+            "anim": anim,
+            "live2dHint": hint,
         },
     }
 
@@ -251,35 +329,79 @@ def find_avatar_entry(src_dir):
     return None
 
 
-def build_manifest(src_dir, meta=None):
-    """按 SPEC §5.2 生成 v2 manifest（打包器唯一输出形态）。
+def resolve_format(value):
+    """把 ``--format`` / ``meta["format"]`` 归一化成 ``"auto"`` / ``"2"`` / ``"3"``。
 
-    ``meta`` 是用户填的 ``{"id","name","subtitle","author","view_hint"}``：
-    缺省时 ``id`` / ``name`` 从目录名生成；``id`` 不做任何清洗（非法就交给
-    校验报 E2006），``view_hint`` 只接受 ``bust`` / ``full``。
-
-    本函数不抛异常：``vits/meta.json`` 读不到时省略 ``sampleRate``，
-    由后续规则报 E3010/E3011/E5003。
+    接受 ``auto`` / ``2`` / ``3`` / ``v2`` / ``v3`` / ``None``；其它值抛 ``ValueError``
+    （编程错误 / 用户参数错误，由 CLI 的 choices 拦截）。
     """
-    root = Path(src_dir)
-    meta = _dict(meta)
-    dir_name = root.name or "card"
+    if value is None:
+        return constants.FORMAT_AUTO
+    if isinstance(value, bool):
+        raise ValueError("format 只能是 auto / 2 / 3")
+    if isinstance(value, int):
+        text = str(value)
+    elif isinstance(value, str):
+        text = value.strip().lower()
+    else:
+        raise ValueError("format 只能是 auto / 2 / 3")
+    if text in ("", constants.FORMAT_AUTO):
+        return constants.FORMAT_AUTO
+    if text.startswith("v"):
+        text = text[1:]
+    if text in ("2", "3"):
+        return text
+    raise ValueError("format 只能是 auto / 2 / 3，收到：%r" % (value,))
 
-    card_id = _text(meta.get("id")).strip() or default_id_from_dir(dir_name)
-    name = _text(meta.get("name")).strip() or dir_name
-    subtitle = _text(meta.get("subtitle"))
-    author = _text(meta.get("author"))
 
-    contents = {}
+def _sanitize_anim(block):
+    """从用户给的 ``meta["anim"]`` 里挑出已知字段（类型不对的字段丢掉）。"""
+    anim = {}
+    if not isinstance(block, dict):
+        return anim
+    for key in constants.ANIM_KNOWN_KEYS:
+        if key not in block:
+            continue
+        value = block[key]
+        if key == "expressionsMap":
+            if isinstance(value, dict):
+                cleaned = {
+                    name: morph
+                    for name, morph in value.items()
+                    if isinstance(name, str) and isinstance(morph, str)
+                }
+                if cleaned:
+                    anim[key] = cleaned
+        elif key == "hide":
+            if isinstance(value, list):
+                anim[key] = [item for item in value if isinstance(item, str)]
+        elif isinstance(value, str) and value.strip():
+            anim[key] = value
+    return anim
 
-    avatar_entry = find_avatar_entry(root)
-    if avatar_entry:
-        contents["avatar"] = {
-            "type": constants.AVATAR_TYPE_DEFAULT,
-            "entry": avatar_entry,
-            "viewHint": _write_view_hint(meta.get("view_hint")),
-        }
 
+def _sanitize_hint(block):
+    """过滤 live2dHint 的已知字段；空结果返回 ``{}``（视为没有 hint）。"""
+    if not isinstance(block, dict):
+        return {}
+    hint = {}
+    for key in constants.LIVE2D_HINT_KEYS:
+        if key not in block:
+            continue
+        value = block[key]
+        if key in ("names", "motionGroups", "params"):
+            if isinstance(value, list):
+                hint[key] = [item for item in value if isinstance(item, str)]
+        elif key == "textureCount":
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                hint[key] = value
+        elif isinstance(value, str) and value.strip():
+            hint[key] = value
+    return hint
+
+
+def _voice_persona_lines(root, contents):
+    """填 v2/v3 共用的 voice / persona / lines（布局规则与 SPEC §5.2 一致）。"""
     voice_dir = root / constants.VOICE_DIR_DEFAULT
     has_voice_dir = voice_dir.is_dir()
     if has_voice_dir:
@@ -300,12 +422,145 @@ def build_manifest(src_dir, meta=None):
         if root_lines.is_file() or voice_lines.is_file():
             contents["lines"] = mirror_rel
     elif root_lines.is_file():
-        # 没有语音目录时诚实指向根目录那份；这种卡本来就会被 E3006 拦下
+        # 没有语音目录时诚实指向根目录那份；v2 会被 E3006 拦下，v3 允许纯语音/3D 卡
         contents["lines"] = constants.VOICE_LINES_FILE
 
-    return {
+
+def _source_manifest(root):
+    """读取素材目录里已有的 ``manifest.json``（防御性；不参与 id/name 生成）。"""
+    path = Path(root) / constants.MANIFEST_PATH
+    if not path.is_file():
+        return None
+    try:
+        with open(path, "r", encoding="utf-8-sig") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError, UnicodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _source_is_v3(source_manifest):
+    """素材目录已有 v3 卡痕迹（version >= 3 / contents.anim / contents.live2dHint）。"""
+    if not isinstance(source_manifest, dict):
+        return False
+    version = source_manifest.get("version")
+    if (
+        isinstance(version, int)
+        and not isinstance(version, bool)
+        and version >= constants.WRITE_FORMAT_VERSION
+    ):
+        return True
+    contents = source_manifest.get("contents")
+    if isinstance(contents, dict) and ("anim" in contents or "live2dHint" in contents):
+        return True
+    return False
+
+
+def build_manifest_info(src_dir, meta=None, *, fmt=None, pmx=None, live2d_hint=None):
+    """构建 manifest 并返回打包需要的附带信息。
+
+    :param src_dir: 素材目录（卡根，不要求 manifest.json）。
+    :param meta: 用户填的 ``{"id","name","subtitle","author","view_hint"}``；
+        另可带 ``format`` / ``pmx`` / ``live2d_hint`` / ``anim`` 以便从 API 传入。
+    :param fmt: ``"auto"`` / ``"2"`` / ``"3"``；缺省取 ``meta["format"]``，再缺省 auto。
+    :param pmx: PMX 路径（相对素材目录或绝对路径）；缺省取 ``meta["pmx"]`` 或自动扫描。
+    :param live2d_hint: 写进 ``contents.live2dHint`` 的 dict；缺省取 ``meta["live2d_hint"]``。
+    :return: ``{"manifest", "version", "extra_files", "pmx_plan", "prune_prefixes",
+        "avatar_entry", "format"}``。
+
+    版本选择（PACKER_ALIGN_v3 D4）：
+
+    * ``auto``：有 pmx / gltf / image 内容 → v3；只有 live2d 内容（或什么都没有）→ v2
+      （现有 GUI / Live2D 路径继续写 v2）；
+    * ``"3"`` / ``"2"``：强制。
+
+    本函数不抛用户可见异常（非法 ``fmt`` 属于编程错误，抛 ``ValueError``）：
+    ``vits/meta.json`` 读不到时省略 ``sampleRate``，由后续规则报 E3010/E3011/E5003。
+    """
+    root = Path(src_dir)
+    meta = _dict(meta)
+    fmt_value = resolve_format(fmt if fmt is not None else meta.get("format"))
+    source_manifest = _source_manifest(root)
+    if live2d_hint is None:
+        candidate_hint = meta.get("live2d_hint")
+        if isinstance(candidate_hint, dict):
+            live2d_hint = candidate_hint
+        elif isinstance(source_manifest, dict):
+            source_contents = source_manifest.get("contents")
+            if isinstance(source_contents, dict) and isinstance(
+                source_contents.get("live2dHint"), dict
+            ):
+                # 重打包已解包的 v3 卡：沿用源 manifest 里的 live2dHint
+                live2d_hint = source_contents["live2dHint"]
+    meta_anim = meta.get("anim") if isinstance(meta.get("anim"), dict) else None
+
+    pmx_spec = pmx if pmx is not None else meta.get("pmx")
+    if not pmx_spec and meta_anim is not None:
+        if _text(meta_anim.get("type")).strip().lower() == "pmx":
+            pmx_spec = _text(meta_anim.get("model")) or None
+    plan = pmxlayout.plan_pmx(str(root), pmx_spec)
+
+    avatar_entry = find_avatar_entry(root)
+    gltf_rel = None
+    if root.is_dir() and not plan["found"] and not plan["requested"] and meta_anim is None:
+        gltf_rel = pmxlayout.find_gltf(root)
+
+    # -- 版本选择 ------------------------------------------------------------
+    has_anim_content = bool(
+        plan["found"] or plan["requested"] or meta_anim is not None or gltf_rel
+        or _source_is_v3(source_manifest)
+    )
+    if fmt_value == constants.FORMAT_AUTO:
+        version = (
+            constants.WRITE_FORMAT_VERSION
+            if has_anim_content
+            else constants.V2_FORMAT_VERSION
+        )
+    else:
+        version = int(fmt_value)
+
+    dir_name = root.name or "card"
+    card_id = _text(meta.get("id")).strip() or default_id_from_dir(dir_name)
+    name = _text(meta.get("name")).strip() or dir_name
+    subtitle = _text(meta.get("subtitle"))
+    author = _text(meta.get("author"))
+
+    contents = {}
+    if version == constants.V2_FORMAT_VERSION and avatar_entry:
+        contents["avatar"] = {
+            "type": constants.AVATAR_TYPE_DEFAULT,
+            "entry": avatar_entry,
+            "viewHint": _write_view_hint(meta.get("view_hint")),
+        }
+    _voice_persona_lines(root, contents)
+
+    # -- contents.anim --------------------------------------------------------
+    anim = None
+    if meta_anim is not None:
+        anim = _sanitize_anim(meta_anim)
+        if anim.get("type") == "pmx" and plan.get("model"):
+            anim["model"] = plan["model"]
+    elif plan["found"] or plan["requested"]:
+        if plan.get("model"):
+            anim = {"type": "pmx", "model": plan["model"]}
+            motion = plan.get("motion") or {}
+            if motion.get("motion"):
+                anim["motion"] = motion["motion"]
+            if motion.get("idle"):
+                anim["idle"] = motion["idle"]
+    elif gltf_rel:
+        anim = {"type": "gltf", "model": gltf_rel}
+    if anim:
+        contents["anim"] = anim
+
+    # -- contents.live2dHint（仅 v3） ------------------------------------------
+    hint = _sanitize_hint(live2d_hint) if live2d_hint is not None else {}
+    if version == constants.WRITE_FORMAT_VERSION and hint:
+        contents["live2dHint"] = hint
+
+    manifest_obj = {
         "format": constants.FORMAT_VALUE,
-        "version": constants.WRITE_FORMAT_VERSION,
+        "version": version,
         "id": card_id,
         "name": name,
         "subtitle": subtitle,
@@ -313,6 +568,38 @@ def build_manifest(src_dir, meta=None):
         "createdAt": utc_now(),
         "contents": contents,
     }
+
+    # v3 不内嵌 Live2D：源目录里的 live2d 外观目录不复制进卡（用户自行导入 + 绑定）
+    prune_prefixes = []
+    if version == constants.WRITE_FORMAT_VERSION and avatar_entry:
+        folder = avatar_entry.rsplit("/", 1)[0] if "/" in avatar_entry else ""
+        if folder:
+            prune_prefixes.append(folder + "/")
+    # PMX 所在目录只在「v3」或「没有 live2d 外观」时整目录重排到 pmx/；
+    # v2 + live2d 卡（现有 GUI 回退路径）保留原目录，只剔除被 pmx/ 消费的文件
+    prune_dir = ""
+    if version == constants.WRITE_FORMAT_VERSION or not avatar_entry:
+        prune_dir = plan.get("prune_dir") or ""
+
+    return {
+        "manifest": manifest_obj,
+        "version": version,
+        "format": fmt_value,
+        "extra_files": dict(plan.get("extra_files") or {}),
+        "pmx_plan": plan,
+        "prune_prefixes": prune_prefixes,
+        "prune_dir": prune_dir,
+        "avatar_entry": avatar_entry,
+    }
+
+
+def build_manifest(src_dir, meta=None, **kwargs):
+    """生成 manifest（向后兼容：``build_manifest(src_dir, meta)`` 仍然可用）。
+
+    返回 :func:`build_manifest_info` 里的 ``manifest``；``fmt`` / ``pmx`` /
+    ``live2d_hint`` 通过关键字参数或 ``meta`` 传入（见 :func:`build_manifest_info`）。
+    """
+    return build_manifest_info(src_dir, meta, **kwargs)["manifest"]
 
 
 # ---------------------------------------------------------------------------
@@ -355,7 +642,8 @@ def to_write_manifest(normalized, meta=None):
 
     return {
         "format": constants.FORMAT_VALUE,
-        "version": constants.WRITE_FORMAT_VERSION,
+        # 归一化视图转回的是 v2 形态（avatar/voice/persona/lines），版本仍写 2
+        "version": constants.V2_FORMAT_VERSION,
         "id": _text(normalized.get("id")) or _text(meta.get("id")),
         "name": _text(normalized.get("name")) or _text(meta.get("name")),
         "subtitle": _text(normalized.get("subtitle")),

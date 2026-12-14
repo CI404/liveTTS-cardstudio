@@ -54,7 +54,7 @@ from gui.screenshot import capture_window_png  # noqa: E402
 from gui.widgets import GhostButton, Pill, SegmentedTabs  # noqa: E402
 
 APP_TITLE = "CardStudio — 角色卡打包工具"
-VERSION = "1.1"
+VERSION = "2.0"
 
 
 # ---------------------------------------------------------------------------

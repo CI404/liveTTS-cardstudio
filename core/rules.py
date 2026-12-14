@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""96 条校验规则（SPEC §6.1 / §6.2 / §6.3），每条一个函数。
+"""校验规则（SPEC §6.1 / §6.2 / §6.3 的 96 条 + 卡 v3 追加的 9 条），每条一个函数。
+
+（CardStudio 2.0 追加 9 条卡 v3 规则 E8001–E8006 / W8001–W8002 / I8001，见文件末尾
+「卡 v3」一节；旧 96 条规则对 v1/v2 卡的行为保持不变。）
 
 约定（SPEC §6.0 + 评审补充通则）：
 
@@ -16,6 +19,7 @@
 import json
 import posixpath
 import re
+import struct
 from dataclasses import dataclass, field
 
 from . import constants
@@ -110,6 +114,58 @@ def _persona(ctx):
 def _lines(ctx):
     contents = _n_contents(ctx)
     return contents.get("lines") if contents else None
+
+
+def _anim(ctx):
+    contents = _n_contents(ctx)
+    default = {
+        "present": False,
+        "type": "",
+        "model": "",
+        "motion": "",
+        "idle": "",
+        "rig": "",
+        "expressions": "",
+        "materials": "",
+        "idleBaked": "",
+        "expressionsMap": {},
+        "hide": [],
+    }
+    if not contents:
+        return default
+    return contents.get("anim") or default
+
+
+def _hint(ctx):
+    contents = _n_contents(ctx)
+    default = {
+        "present": False,
+        "names": [],
+        "motionGroups": [],
+        "paramSig": "",
+        "textureCount": 0,
+        "preferredModelId": "",
+        "params": [],
+        "paramSource": "",
+    }
+    if not contents:
+        return default
+    return contents.get("live2dHint") or default
+
+
+def _source_version(ctx):
+    normalized = _norm(ctx)
+    if not normalized:
+        return None
+    value = normalized.get("source_version")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _is_v3(ctx):
+    version = _source_version(ctx)
+    return version is not None and version >= constants.WRITE_FORMAT_VERSION
 
 
 def _voice_dir(ctx):
@@ -218,6 +274,12 @@ def _manifest_paths(ctx):
     lines = _lines(ctx)
     if lines:
         paths.append(("contents.lines", lines, False))
+    anim = _anim(ctx)
+    if anim.get("present") and anim.get("type") in constants.ANIM_TYPES:
+        for key in constants.ANIM_PATH_FIELDS:
+            value = anim.get(key)
+            if isinstance(value, str) and value:
+                paths.append(("contents.anim." + key, value, False))
     return paths
 
 
@@ -567,7 +629,14 @@ def check_W1002(ctx):
 
 
 def check_W1003(ctx):
+    """非 ASCII 条目名：v2 Live2D 卡与其它形态仍警告；v3 PMX/glTF/image 卡放行。
+
+    HANDOFF §1 明确允许中文名，PMX/glTF 的资源引用写在文件内部（自带编码），
+    条目名只要与引用逐字节一致即可，不再属于「未验证风险」。
+    """
     if not ctx.has_container():
+        return None
+    if _is_v3(ctx) and _anim(ctx).get("type") in constants.ANIM_TYPES:
         return None
     results = []
     for entry in ctx.container.entries:
@@ -901,7 +970,9 @@ def check_E6006(ctx):
 
 
 def _is_empty_card(ctx):
-    """SPEC §6.1 E3001：contents 不含任何已知块（voice/vits/avatar/live2d/persona/lines 全缺）。
+    """SPEC §6.1 E3001：contents 不含任何已知块。
+
+    已知块：voice/vits/avatar/live2d/persona/lines；卡 v3 追加 anim / live2dHint。
 
     ``contents`` 整个缺失时由 E2009 负责，不算「空卡」。
     """
@@ -915,6 +986,8 @@ def _is_empty_card(ctx):
         or contents["voice"].get("present")
         or contents.get("persona")
         or contents.get("lines")
+        or _anim(ctx).get("present")
+        or _hint(ctx).get("present")
     )
 
 
@@ -1158,6 +1231,8 @@ def check_I4002(ctx):
 
 
 def check_E3006(ctx):
+    if _is_v3(ctx):
+        return None  # 卡 v3：语音是可选块（HANDOFF §12.2）
     contents = _n_contents(ctx)
     if not contents or _raw_contents(ctx) is None:
         return None
@@ -1521,6 +1596,8 @@ def check_W5003(ctx):
 
 
 def check_W3001(ctx):
+    if _is_v3(ctx):
+        return None  # 卡 v3 允许纯语音 / 3D 卡，外观可空
     if _raw_contents(ctx) is None:
         return None
     contents = _n_contents(ctx)
@@ -1530,6 +1607,8 @@ def check_W3001(ctx):
         return None  # 空卡只报 E3001
     if contents["avatar"].get("present"):
         return None
+    if _anim(ctx).get("present"):
+        return None  # contents.anim 也是自带外观（2026-12-12 起的 v2 PMX 卡）
     return issue("W3001", path=ctx.manifest_pathname())
 
 
@@ -1663,6 +1742,311 @@ def check_W2005(ctx):
 
 
 # ---------------------------------------------------------------------------
+# 十二、卡 v3（PACKER_HANDOFF §11 / §12.2）：anim / report.json / 贴图预算 / live2dHint
+# ---------------------------------------------------------------------------
+
+
+def _report_cached(ctx):
+    """读 ``report.json``（带缓存）：返回 ``(present, obj, error, path)``。"""
+    key = "report_json"
+    if key in ctx._cache:
+        return ctx._cache[key]
+    present, obj, error, path = False, None, "", constants.REPORT_FILE
+    if ctx.source is not None:
+        actual = _entry_actual(ctx, constants.REPORT_FILE)
+        if actual and ctx.source.has_file(actual):
+            present = True
+            path = actual
+            obj, error = _read_json(ctx, actual)
+    ctx._cache[key] = (present, obj, error, path)
+    return ctx._cache[key]
+
+
+_JPEG_SOF_MARKERS = frozenset(
+    (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF)
+)
+
+
+def _jpeg_dimensions(head):
+    """从 JPEG 头部找 SOF 段读宽高；找不到返回 ``None``。"""
+    offset = 2
+    size = len(head)
+    while offset + 4 <= size:
+        if head[offset] != 0xFF:
+            offset += 1
+            continue
+        marker = head[offset + 1]
+        if marker == 0xFF:
+            offset += 1
+            continue
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            offset += 2
+            continue
+        if marker == 0xD9:
+            return None
+        length = struct.unpack(">H", head[offset + 2:offset + 4])[0]
+        if length < 2:
+            return None
+        if marker in _JPEG_SOF_MARKERS:
+            if offset + 9 > size:
+                return None
+            height, width = struct.unpack(">HH", head[offset + 5:offset + 9])
+            return (int(width), int(height))
+        offset += 2 + length
+    return None
+
+
+def _texture_dimensions(head, name):
+    """从文件头解析图片的 ``(w, h)``；认不出返回 ``None``（纯标准库）。"""
+    if not head:
+        return None
+    try:
+        if head[:8] == b"\x89PNG\r\n\x1a\n":
+            if len(head) >= 24 and head[12:16] == b"IHDR":
+                width, height = struct.unpack(">II", head[16:24])
+                return (int(width), int(height))
+            return None
+        if head[:6] in (b"GIF87a", b"GIF89a") and len(head) >= 10:
+            width, height = struct.unpack("<HH", head[6:10])
+            return (int(width), int(height))
+        if head[:2] == b"BM" and len(head) >= 26:
+            width, height = struct.unpack("<ii", head[18:26])
+            return (abs(int(width)), abs(int(height)))
+        if head[:4] == b"DDS " and len(head) >= 20:
+            height, width = struct.unpack("<II", head[12:20])
+            return (int(width), int(height))
+        if head[:4] == b"RIFF" and len(head) >= 30 and head[8:12] == b"WEBP":
+            chunk = head[12:16]
+            if chunk == b"VP8X":
+                width = 1 + int.from_bytes(head[24:27], "little")
+                height = 1 + int.from_bytes(head[27:30], "little")
+                return (int(width), int(height))
+            if chunk == b"VP8 ":
+                width = struct.unpack("<H", head[26:28])[0] & 0x3FFF
+                height = struct.unpack("<H", head[28:30])[0] & 0x3FFF
+                return (int(width), int(height))
+            if chunk == b"VP8L" and len(head) >= 25:
+                bits = int.from_bytes(head[21:25], "little")
+                return ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+            return None
+        if head[:2] == b"\xff\xd8":
+            return _jpeg_dimensions(head)
+        if name.lower().endswith(".tga") and len(head) >= 16:
+            if (
+                head[0] in (0, 1, 2, 3, 9, 10, 11)
+                and head[1] in (0, 1)
+                and head[2] in (1, 2, 3, 4, 9, 10, 11)
+            ):
+                width, height = struct.unpack("<HH", head[12:16])
+                if width and height:
+                    return (int(width), int(height))
+    except (struct.error, ValueError):
+        return None
+    return None
+
+
+def _texture_ref_key(value):
+    """贴图路径归一化 key（``\\`` → ``/``、去 ``./``、小写），用于 W8002 去重。"""
+    text = value.replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return text.lower()
+
+
+def check_E8001(ctx):
+    anim = _anim(ctx)
+    if not anim.get("present"):
+        return None
+    if anim.get("type") != constants.ANIM_TYPE_LIVE2D:
+        return None
+    return issue("E8001", path=ctx.manifest_pathname())
+
+
+def check_E8002(ctx):
+    anim = _anim(ctx)
+    if not anim.get("present"):
+        return None
+    anim_type = anim.get("type")
+    if anim_type in constants.ANIM_TYPES:
+        return None
+    if anim_type == constants.ANIM_TYPE_LIVE2D:
+        return None  # E8001 已经报过
+    return issue(
+        "E8002",
+        path=ctx.manifest_pathname(),
+        type=_fmt(anim_type) if anim_type else "(缺失)",
+    )
+
+
+def check_E8003(ctx):
+    """§11.4 路径一致性：manifests.contents.anim.model 指向的文件必须真的在卡里。"""
+    anim = _anim(ctx)
+    if not anim.get("present") or anim.get("type") not in constants.ANIM_TYPES:
+        return None
+    model = anim.get("model")
+    if not isinstance(model, str) or not model.strip():
+        return issue("E8003", path=ctx.manifest_pathname(), model="(未填写)")
+    if _declared_path_unusable(model):
+        return None  # E6001–E6005 已经报过
+    if ctx.source is None:
+        return None
+    actual = _entry_actual(ctx, model)
+    if actual and ctx.source.has_file(actual):
+        return None
+    # 只大小写不同的路径由 E6006 负责（find_any 会返回近似条目）
+    return issue("E8003", path=model, model=model)
+
+
+def check_E8006(ctx):
+    """contents.anim 声明的辅助文件（motion/idle/烘焙文件）必须在卡里存在。"""
+    anim = _anim(ctx)
+    if not anim.get("present") or anim.get("type") not in constants.ANIM_TYPES:
+        return None
+    if ctx.source is None:
+        return None
+    generated = {
+        constants.RIG_FILE,
+        constants.EXPRESSIONS_FILE,
+        constants.MATERIALS_FILE,
+        constants.IDLE_FILE,
+    }
+    results = []
+    for field_name in constants.ANIM_AUX_PATH_FIELDS:
+        value = anim.get(field_name)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        if ctx.mode == "dir" and value in generated:
+            continue  # 打包时才生成的烘焙文件，源目录里还不存在
+        if _declared_path_unusable(value):
+            continue  # E6001–E6005 已经报过
+        actual = _entry_actual(ctx, value)
+        if actual and ctx.source.has_file(actual):
+            continue
+        results.append(issue("E8006", path=value, field=field_name))
+    return results
+
+
+def check_E8004(ctx):
+    if ctx.mode != "lcard" or not _is_v3(ctx) or ctx.source is None:
+        return None
+    present, _obj, _error, _path = _report_cached(ctx)
+    if present:
+        return None
+    return issue("E8004", path=constants.REPORT_FILE)
+
+
+def check_E8005(ctx):
+    if ctx.mode != "lcard":
+        return None
+    present, obj, error, path = _report_cached(ctx)
+    if not present:
+        return None
+    if obj is None:
+        return issue("E8005", path=path, detail=error or "不是合法 JSON")
+    if not isinstance(obj, dict):
+        return issue("E8005", path=path, detail="顶层不是 JSON 对象")
+    results = []
+    for key in constants.REPORT_REQUIRED_KEYS:
+        if key not in obj:
+            results.append(issue("E8005", path=path, detail="缺少字段 %s" % key))
+            continue
+        value = obj.get(key)
+        if key == "version":
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                results.append(issue("E8005", path=path, detail="version 必须是正整数"))
+        elif key in constants.REPORT_DICT_KEYS:
+            if not isinstance(value, dict):
+                results.append(issue("E8005", path=path, detail="%s 必须是对象" % key))
+        elif key in constants.REPORT_LIST_KEYS:
+            if not isinstance(value, list):
+                results.append(issue("E8005", path=path, detail="%s 必须是数组" % key))
+    return results
+
+
+def check_W8001(ctx):
+    """§11.2：report.json.textures.bytesDecoded > 128 MB 时告警。"""
+    if ctx.mode != "lcard":
+        return None
+    present, obj, _error, path = _report_cached(ctx)
+    if not present or not isinstance(obj, dict):
+        return None
+    textures = obj.get("textures")
+    if not isinstance(textures, dict):
+        return None
+    value = textures.get("bytesDecoded")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value <= constants.TEXTURE_BUDGET_BYTES:
+        return None
+    return issue("W8001", path=path, mb="%.1f" % (float(value) / (1024.0 * 1024.0)))
+
+
+def check_W8002(ctx):
+    """§11.1：有贴图最长边 > 2048（report.oversize + v3 卡扫图片头）。"""
+    if ctx.mode != "lcard" or ctx.source is None:
+        return None
+    present, obj, _error, _path = _report_cached(ctx)
+    oversized = {}
+    report_keys = set()
+    if present and isinstance(obj, dict):
+        textures = obj.get("textures")
+        if isinstance(textures, dict) and isinstance(textures.get("oversize"), list):
+            for entry in textures["oversize"]:
+                if not isinstance(entry, dict):
+                    continue
+                item_path = entry.get("path")
+                if not isinstance(item_path, str) or not item_path:
+                    item_path = "(未知贴图)"
+                width = entry.get("w")
+                height = entry.get("h")
+                known = (
+                    isinstance(width, int)
+                    and not isinstance(width, bool)
+                    and isinstance(height, int)
+                    and not isinstance(height, bool)
+                )
+                if known and max(width, height) <= constants.TEXTURE_MAX_SIDE:
+                    continue
+                oversized[item_path] = (
+                    str(width) if known else "?",
+                    str(height) if known else "?",
+                )
+                report_keys.add(_texture_ref_key(item_path))
+    if _is_v3(ctx):
+        for name in ctx.source.files():
+            lower = name.lower()
+            if not lower.endswith(constants.TEXTURE_IMAGE_SUFFIXES):
+                continue
+            if any(
+                _texture_ref_key(name) == key or _texture_ref_key(name).endswith("/" + key)
+                for key in report_keys
+            ):
+                continue  # report.oversize 已经记过
+            head = ctx.source.read_head(name, 262144)
+            dims = _texture_dimensions(head or b"", name)
+            if not dims:
+                continue
+            width, height = dims
+            if max(width, height) > constants.TEXTURE_MAX_SIDE:
+                oversized[name] = (str(width), str(height))
+    results = []
+    for item_path in sorted(oversized):
+        width_text, height_text = oversized[item_path]
+        results.append(issue("W8002", path=item_path, w=width_text, h=height_text))
+    return results
+
+
+def check_I8001(ctx):
+    if not _is_v3(ctx):
+        return None
+    if _is_empty_card(ctx):
+        return None  # 空卡只报 E3001
+    if _hint(ctx).get("present"):
+        return None
+    return issue("I8001", path=ctx.manifest_pathname())
+
+
+# ---------------------------------------------------------------------------
 # 执行顺序（SPEC §6.4；E6xxx 与几个未列出的码按评审结论插入）
 # ---------------------------------------------------------------------------
 
@@ -1751,6 +2135,21 @@ RULE_PHASES = (
     ("lines", (check_E5005, check_E5006, check_W5002, check_W5003)),
     # step 11：布局与运行时一致性
     ("layout", (check_W3001, check_W3002, check_W3003, check_W3004, check_W3005, check_I3001, check_I3002)),
+    # step 11.5：卡 v3（anim / report.json / 贴图预算 / live2dHint，HANDOFF §11 / §12.2）
+    (
+        "v3",
+        (
+            check_E8001,
+            check_E8002,
+            check_E8003,
+            check_E8006,
+            check_E8004,
+            check_E8005,
+            check_W8001,
+            check_W8002,
+            check_I8001,
+        ),
+    ),
     # step 12：体积/优化提示（W2001–W2005、I*）
     (
         "metadata",

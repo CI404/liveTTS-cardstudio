@@ -139,7 +139,8 @@ class ManifestStructureTests(SyntheticCardTest):
 
     def test_version_too_new(self):
         manifest = self._manifest()
-        manifest["version"] = 3
+        # 卡 v3 自 2.0 起已支持；版本过新用 4 验证 E2004
+        manifest["version"] = 4
         report = self.validate_card(manifest)
         self.assertIn("E2004", H.codes(report))
         self.assertFalse(report["parsable"])

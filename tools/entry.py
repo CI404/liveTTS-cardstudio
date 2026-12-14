@@ -30,6 +30,31 @@ ROOT = Path(__file__).resolve().parent.parent
 LOG_ENV = "CARDSTUDIO_LOG"
 LOG_NAME = "CardStudio.log"
 
+#: 顶层第一个参数命中这些子命令时走 CLI（cli.py），否则走 GUI（gui/app.py）。
+CLI_COMMANDS = ("validate", "pack", "unpack", "inspect", "match-live2d")
+HELP_FLAGS = ("--help", "-h")
+
+USAGE = """CardStudio 用法：
+
+  CardStudio.exe [GUI 参数]                 启动图形界面
+  CardStudio.exe <子命令> [参数...]         命令行模式
+
+CLI 子命令（退出码：0 成功 / 1 校验失败 / 2 参数错误 / 3 IO 错误）：
+  validate <path> [--mode auto|lcard|dir] [--json]
+  pack <src> -o <out.lcard> [--id X] [--name Y] [--subtitle Z] [--author W]
+             [--view-hint bust|full] [--format auto|2|3] [--pmx <pmx>]
+             [--hint-from <live2d 目录>] [--json]
+  unpack <lcard> -d <dir> [--json]
+  inspect <lcard> [--json]
+  match-live2d --card <card.lcard|dir> --models <live2d 目录>
+               --out <bindings.json> [--json]
+
+查看某个子命令的详细参数：CardStudio.exe <子命令> --help
+
+GUI 参数（不带子命令时直接启动界面，例如 --smoke）：
+  --smoke / --smoke-pack / --smoke-cancel / --scenario <name> / --real / --screenshot <png>
+"""
+
 _log_file = None
 _streams_were_missing = []
 
@@ -158,13 +183,68 @@ def _bootstrap_path() -> None:
         pass
 
 
+def _argv_list(argv):
+    """把 ``main(argv)`` 的参数统一成 list（None = 取 sys.argv[1:]）。"""
+    if argv is None:
+        return list(sys.argv[1:])
+    return list(argv)
+
+
+def is_cli_command(argv=None) -> bool:
+    """第一个参数是否为 CLI 子命令（validate/pack/unpack/inspect/match-live2d）。"""
+    args = _argv_list(argv)
+    return bool(args) and args[0] in CLI_COMMANDS
+
+
+def _is_cli_like(argv) -> bool:
+    """CLI 子命令或顶层 --help / -h：横幅只写日志，保持 stdout 干净可被脚本解析。"""
+    args = _argv_list(argv)
+    return bool(args) and (args[0] in CLI_COMMANDS or args[0] in HELP_FLAGS)
+
+
+def _attach_console_for_cli() -> None:
+    """冻结的 ``--windowed`` EXE 被控制台直接启动时原本没有 stdout/stderr。
+
+    GUI 双击/脱离控制台时 ``AttachConsole`` 会失败（保持只写日志）；脚本重定向时
+    句柄本来就存在（``_streams_were_missing`` 为空），不会替换 stdout，--json 仍纯净。
+    这是 CLI 子命令的体验补强：失败不影响分发与退出码。
+    """
+    if not getattr(sys, "frozen", False) or not _streams_were_missing:
+        return
+    try:
+        import ctypes
+
+        if not ctypes.windll.kernel32.AttachConsole(-1):  # ATTACH_PARENT_PROCESS
+            return
+    except Exception:  # noqa: BLE001 - 非 Windows / 没有父控制台
+        return
+    try:
+        console = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
+    except OSError:
+        return
+    for name in _streams_were_missing:
+        current = getattr(sys, name, None)
+        setattr(sys, name, _Tee(console, current) if current is not None else console)
+
+
 def main(argv=None) -> int:
+    """分发：子命令 → cli.main（退出码 0/1/2/3）；否则 → GUI（--smoke 等原样透传）。"""
+    args = _argv_list(argv)
+    if args and (args[0] in HELP_FLAGS or args[0] in CLI_COMMANDS):
+        _attach_console_for_cli()
+    if args and args[0] in HELP_FLAGS:
+        print(USAGE)
+        return 0
+    if args and args[0] in CLI_COMMANDS:
+        from cli import main as cli_main
+
+        return int(cli_main(args) or 0)
     from gui.app import main as gui_main
 
-    return int(gui_main(argv) or 0)
+    return int(gui_main(args) or 0)
 
 
-def _banner() -> None:
+def _banner(stream=None) -> None:
     missing = ",".join(_streams_were_missing) or "none"
     print(
         "[entry] CardStudio 启动："
@@ -174,6 +254,7 @@ def _banner() -> None:
         f"argv={sys.argv[1:]}，"
         f"sys.stdout/stderr 原本缺失={missing}，"
         f"时间={time.strftime('%Y-%m-%d %H:%M:%S')}",
+        file=stream if stream is not None else sys.stdout,
         flush=True,
     )
 
@@ -181,7 +262,12 @@ def _banner() -> None:
 if __name__ == "__main__":
     _attach_streams()
     _bootstrap_path()
-    _banner()
+    if _is_cli_like(sys.argv[1:]):
+        # 子命令 / 顶层 help：横幅只进日志（避免污染 --json 的 stdout）
+        if _log_file is not None:
+            _banner(_log_file)
+    else:
+        _banner()
     try:
         code = main()
     except SystemExit:

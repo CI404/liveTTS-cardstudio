@@ -218,3 +218,18 @@ python cli.py inspect 某张卡.lcard             # 只体检，不落盘
 CardStudio 1.0.0，2026-12-11。
 
 许可证尚未确定，在明确之前请当作「保留所有权利」看待。
+
+
+---
+
+## 补充：v3 卡（2.0.0 起）
+
+2.0.0 起打包器也能打 **v3 卡**：外观不再内嵌 Live2D，而是用 `contents.anim` 承载 3D 模型（PMX / glTF / image），
+Live2D 模型由用户单独导入 App、卡片用 `live2dHint` 指向它。
+
+- **命令行**：`python cli.py pack <素材> -o <输出> --format 3 [--pmx <模型>] [--hint-from <Live2D 目录>]`
+- **Live2D 匹配**：`python cli.py match-live2d --card <卡> --models <目录> --out bindings.json`
+- v3 卡会带 `rig.json` / `expressions.json` / `materials.json` / `idle.json`（PMX 烘焙）和 `report.json`
+- **v3 的 PMX / glTF / image 卡允许中文文件名**；v2 的 Live2D 卡仍要求 ASCII（`E7002`）
+
+向导界面这一版还是按 v2（Live2D 内嵌）走，v3 走命令行。

@@ -4,7 +4,8 @@
 对应 SPEC：
 
 * §1.2 zip 根布局
-* §1.3 条目名（正斜杠、相对路径、无 `..`、无目录条目、ASCII）
+* §1.3 条目名（正斜杠、相对路径、无 `..`、无目录条目；v2 卡 ASCII，
+  v3 PMX/glTF/image 卡允许 UTF-8 中文名，见 PACKER_HANDOFF §1）
 * §1.4 压缩方式与编码
 * §1.5 写入参数（**手工构造 ``ZipInfo``**，见 :func:`write_lcard`）
 * §2.0 / §6.0 读取时需要同时面对「.lcard 文件」和「素材目录」两种来源
@@ -190,8 +191,13 @@ def _make_zipinfo(rel_path):
     return info
 
 
-def _check_writable_name(rel_path):
-    """写入前自检条目名（违反属于编程错误，直接 ValueError）。"""
+def _check_writable_name(rel_path, allow_non_ascii=False):
+    """写入前自检条目名（违反属于编程错误，直接 ValueError）。
+
+    :param allow_non_ascii: ``True`` 时允许 UTF-8 条目名（v3 PMX/glTF/image 卡，
+        HANDOFF §1「允许中文名」）；默认 ``False`` 保持 v2 Live2D 卡的 ASCII 约束。
+        反斜杠 / 绝对路径 / 盘符 / ``..`` / 空段 / 目录条目在任何模式下都拒绝。
+    """
     if not isinstance(rel_path, str) or not rel_path:
         raise ValueError("条目名必须是非空字符串")
     if "\\" in rel_path:
@@ -206,7 +212,7 @@ def _check_writable_name(rel_path):
         raise ValueError("条目名不得含空路径段：%r" % (rel_path,))
     if rel_path.endswith("/"):
         raise ValueError("本契约不写目录条目：%r" % (rel_path,))
-    if not rel_path.isascii():
+    if not allow_non_ascii and not rel_path.isascii():
         raise ValueError("条目名必须是 ASCII：%r" % (rel_path,))
 
 
@@ -215,12 +221,14 @@ def _check_writable_name(rel_path):
 # ---------------------------------------------------------------------------
 
 
-def write_lcard(out_path, entries):
+def write_lcard(out_path, entries, *, allow_non_ascii=False):
     """把 ``entries`` 写成 .lcard。
 
     :param out_path: 输出文件路径（父目录必须已存在）。
     :param entries: 可迭代的 ``(rel_path, bytes | os.PathLike)``；
         传路径时按已知大小流式写入，避免整卡进内存。
+    :param allow_non_ascii: 允许 UTF-8 条目名（v3 PMX/glTF/image 卡）；默认 ``False``
+        仍强制 ASCII（v2 Live2D 卡）。非 ASCII 名由 zipfile 自动写 UTF-8 标志位。
     :return: ``(写入的文件数, 解压后总字节数)``。
     :raises ContainerWriteError: 可预期的写入失败（E7001 / E7003 / E7005）。
     :raises ValueError: 条目名违反 SPEC（编程错误）。
@@ -241,7 +249,7 @@ def write_lcard(out_path, entries):
             compresslevel=constants.ZIP_COMPRESS_LEVEL,
         ) as archive:
             for rel_path, payload in entries:
-                _check_writable_name(rel_path)
+                _check_writable_name(rel_path, allow_non_ascii=allow_non_ascii)
                 info = _make_zipinfo(rel_path)
                 if isinstance(payload, (bytes, bytearray, memoryview)):
                     data = bytes(payload)
@@ -422,6 +430,10 @@ class CardSource:
     def read(self, rel_path):  # pragma: no cover - 抽象
         raise NotImplementedError
 
+    def read_head(self, rel_path, limit=262144):  # pragma: no cover - 抽象
+        """只读文件头 ``limit`` 字节（贴图尺寸探测用，避免把整张大图读进内存）。"""
+        raise NotImplementedError
+
 
 class DirSource(CardSource):
     """素材目录来源。
@@ -429,15 +441,18 @@ class DirSource(CardSource):
     :param root: 素材目录（视为卡根，不要求 manifest.json）
     :param aliases: 虚拟条目映射（``虚拟路径 -> 真实路径``），用于打包时
         「根 lines.json 会自动镜像成 vits/lines.json」的预演。
+    :param extra_files: 额外条目映射（``卡内虚拟路径 -> 磁盘真实路径``），用于
+        打包前预演「PMX + 贴图会被放进包内 pmx/ 目录」这类重排（路径允许在源目录外）。
     """
 
     kind = "dir"
 
-    def __init__(self, root, aliases=None):
+    def __init__(self, root, aliases=None, extra_files=None):
         super().__init__()
         self.root = Path(root)
         self.error = ""
         self._real = {}
+        self._extra = set()
         if not self.root.is_dir():
             self.error = "素材目录不存在：%s" % self.root
             self._rebuild_ci()
@@ -468,6 +483,24 @@ class DirSource(CardSource):
             self._files[virtual] = self._files[real]
             self._real[virtual] = self._real[real]
 
+        for virtual, real in (extra_files or {}).items():
+            if not isinstance(virtual, str) or virtual in self._files:
+                continue
+            if not is_safe_entry_name(virtual):
+                continue
+            try:
+                path = Path(real)
+                if not path.is_absolute():
+                    path = self.root / path
+                size = path.stat().st_size
+                if not path.is_file():
+                    continue
+            except OSError:
+                continue
+            self._files[virtual] = size
+            self._real[virtual] = path
+            self._extra.add(virtual)
+
         self._rebuild_ci()
 
     def read(self, rel_path):
@@ -477,11 +510,25 @@ class DirSource(CardSource):
         try:
             resolved = target.resolve()
             root = self.root.resolve()
-            if resolved != root and root not in resolved.parents:
+            if rel_path not in self._extra and resolved != root and root not in resolved.parents:
                 return None
             return resolved.read_bytes()
         except OSError:
             return None
+
+    def read_head(self, rel_path, limit=262144):
+        target = self._real.get(rel_path)
+        if target is None:
+            return b""
+        try:
+            resolved = target.resolve()
+            root = self.root.resolve()
+            if rel_path not in self._extra and resolved != root and root not in resolved.parents:
+                return b""
+            with open(resolved, "rb") as handle:
+                return handle.read(limit)
+        except OSError:
+            return b""
 
 
 class ZipSource(CardSource):
@@ -563,6 +610,16 @@ class ZipSource(CardSource):
         except Exception:  # 坏条目/加密/CRC 错：交给 E1009/E2001 等规则报告
             return None
 
+    def read_head(self, rel_path, limit=262144):
+        info = self._zipinfo.get(rel_path)
+        if info is None or self._archive is None:
+            return b""
+        try:
+            with self._archive.open(info) as handle:
+                return handle.read(limit)
+        except Exception:  # 坏条目/加密：按「读不到」处理
+            return b""
+
     def close(self):
         if self._archive is not None:
             try:
@@ -602,6 +659,9 @@ class PrefixedSource(CardSource):
 
     def read(self, rel_path):
         return self.base.read(self.prefix + "/" + rel_path)
+
+    def read_head(self, rel_path, limit=262144):
+        return self.base.read_head(self.prefix + "/" + rel_path, limit)
 
 
 def inspect_container(path):

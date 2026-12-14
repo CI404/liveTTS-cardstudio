@@ -123,6 +123,27 @@ class WriteLcardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             container.write_lcard(out, [("中文.txt", b"x")])
 
+    def test_allows_non_ascii_when_requested(self):
+        """v3 PMX/glTF/image 卡允许中文条目名（HANDOFF §1）：写 UTF-8 标志位且可读回。"""
+        out = os.path.join(self.tmp, "cn.lcard")
+        count, total = container.write_lcard(
+            out,
+            [("manifest.json", b"{}"), ("贴图/中文.png", b"x")],
+            allow_non_ascii=True,
+        )
+        self.assertEqual(count, 2)
+        self.assertEqual(total, 3)
+        with zipfile.ZipFile(out) as archive:
+            info = archive.getinfo("贴图/中文.png")
+            self.assertTrue(info.flag_bits & 0x800, "非 ASCII 条目名必须带 UTF-8 标志位（bit 11）")
+            self.assertEqual(archive.read("贴图/中文.png"), b"x")
+
+    def test_allow_non_ascii_still_rejects_unsafe_paths(self):
+        out = os.path.join(self.tmp, "unsafe.lcard")
+        for name in ("../中文.txt", "/中文.txt", "C:/中文.txt", "a\\中文.txt", "dir/", "dir//x"):
+            with self.assertRaises(ValueError, msg="必须继续拦截：%r" % name):
+                container.write_lcard(out, [(name, b"x")], allow_non_ascii=True)
+
     def test_write_from_path_streams(self):
         out = os.path.join(self.tmp, "stream.lcard")
         payload = os.path.join(self.tmp, "payload.bin")

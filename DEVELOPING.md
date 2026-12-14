@@ -8,7 +8,14 @@
 ├── README.md          用户向门面
 ├── DEVELOPING.md      本文件
 ├── SPEC.md            打包契约：101 个错误码、校验规则、格式版本兼容、已知的 App 侧缺陷
-├── cli.py             命令行入口
+├── cli.py             命令行入口（validate/pack/unpack/inspect/match-live2d）
+├── pmxkit/            PMX 解析 + 语义骨/表情映射 + 四个烘焙 JSON
+│   ├── pmx.py             PMX 2.0/2.1 二进制解析
+│   ├── semantic.py        语义骨映射（从自研引擎 mmd-standard.js 移植）
+│   ├── morph.py           语义表情组（从 mmd-expression.js 移植）
+│   ├── textures.py        贴图尺寸 / bytesDecoded / 缺失
+│   └── bake.py            组装 rig/expressions/materials/idle
+├── live2dkit/         Live2D 模型库扫描与匹配（models.json / bindings.json）
 ├── core/              纯逻辑，无界面依赖
 │   ├── api.py             对外只暴露 5 个函数
 │   ├── constants.py       契约常量（对应 SPEC 附录 A）
@@ -75,13 +82,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build_exe.ps1
 
 需要单文件形态时再单独测，不要直接沿用。
 
+**另外**：在带受限 ACL 的目录（如 DSH 工作区）里运行 onefile 会直接失败——
+`Could not create temporary directory!`，且该 exe 在工作区内连写 `%TEMP%` 都会被拒。
+所以 onefile 用完即删，onedir 也要拿到工作区外（或普通目录）再跑。
+
 ## 测试
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
 
-222 个用例，约 2.6 秒。覆盖范围：
+494 个用例，约 16 秒。覆盖范围：
 
 - `test_samples.py` 逐个夹具对期望错误码（反斜杠、路径穿越、非法 id、缺贴图…）
 - `test_roundtrip.py` 打包 → 校验 → 解包 → 逐文件哈希比对
