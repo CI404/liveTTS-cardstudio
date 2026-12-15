@@ -21,8 +21,8 @@ $py='D:\VITS更新计划\4_训练工具\vits-upgrade\.venv\Scripts\python.exe'
 | `pack_tab.py` | 打包页（向导入口 + 最近结果）；外观（Live2D / 3D PMX·glTF / 只有语音）/语音识别、临时目录组装（硬链接优先）、校验、Live2D 模型库匹配/绑定、打包、复校、取消 |
 | `wizard.py` | 二级向导窗口：顶部横排 5 步步骤条 + 每步内容 + 关闭确认；多个 `model3.json` 的深色选择框；第 4 步「可选：绑定 Live2D 模型」折叠区与结果页「详情」折叠 |
 | `inspect_tab.py` | 体检页：inspect、文件信息、解包、`importable`/`ok` 双轨结论 |
-| `issues_view.py` | 唯一的 issue 渲染控件（两页共用），error→warning→info / code 升序 / hint 折叠 |
-| `widgets.py` | 深色自制控件：RoundedCard / PrimaryButton / GhostButton / Pill / SegmentedTabs / Segmented / SlimProgress / DarkEntry / ChipFlow / Fold / MessageDialog |
+| `issues_view.py` | 唯一的 issue 渲染控件（两页共用），error→warning→info / code 升序 / hint 折叠；向导第 4 步用 `compact=True` 把「结论 + 计数 + 三轨 chip」摘要交给调用方摆放（主窗口默认版式不变） |
+| `widgets.py` | 深色自制控件：RoundedCard / PrimaryButton / GhostButton / LinkButton / Pill / SegmentedTabs / Segmented / SlimProgress / DarkEntry / ChipFlow / Fold / MessageDialog |
 | `mock_core.py` | 与 `core.api` 同签名的假实现（固定报告 + 真实 zip + 真进度/取消）；v3：`fmt=3` 写 `manifest.version=3` / `anim` / `live2dHint` / `report.json` |
 | `tasks.py` | `BackgroundTask`：子线程 + queue + `after(80)` 轮询，主线程只刷 UI |
 | `theme.py` | 深色色板（唯一色源）、中文字体、DPI 缩放、ttk 深色滚动条 |
@@ -39,21 +39,28 @@ $py='D:\VITS更新计划\4_训练工具\vits-upgrade\.venv\Scripts\python.exe'
 - 内容区是圆角卡片（`RoundedCard`），卡片内 padding 走 `theme.px()`，高 DPI 同步放大；
 - 按钮/进度条/输入框/徽标/pill 全部自绘（Canvas `create_polygon(smooth=True)`），
   ttk 只留滚动条并用 `ttk.Style` 的 clam 主题染深；
+- 字号层级走 `theme` 的 H1=15 / H2=11 / H3=10 / BODY=10 / SMALL=9（点值，随 DPI 放大）；
+  次要文字提亮到 `TEXT_SUB` ≈ 6:1、`TEXT_DIM` ≈ 4.8:1（对 `PANEL` 底），主按钮 hover
+  用 `ACCENT_HI`；`LinkButton` 是无底无边的低权重文字按钮（次要操作不抢主按钮）；
 - 校验结果的 issue 行 = 左侧 3px 级别色条 + 等宽 code 徽标 + message + path 小字 +
   「展开建议」，hover 整行变 `PANEL_2`，展开的 hint 用左侧细线 + `PANEL_2` 底。
 
 ## 打包向导（5 步）
 
 主窗口「打包」页只是入口：点「开始打包」弹出**模态二级窗口**（`Toplevel` +
-`transient` + `grab_set`），顶部是常驻的横排步骤条，内容是逐步向导：
+`transient` + `grab_set`）。顶部只有一条窄顶栏：左边产品名，右边是单行 5 步步骤条
+（只有数字圆点 + 短标签，不再在步骤条里重复每步说明）。每步内容是一张大圆角卡片：
+先是「第 X 步 · 共 5 步」眉题 + 页面标题 + 一句话说明，再是底色更亮的语义子卡片
+（`PANEL_2` + 1px 边框），底部固定「取消（文字链接）/ 提示 / 上一步（描边）/
+下一步（唯一主按钮）」。
 
 | 步 | 标题 | 做什么 |
 |---|---|---|
-| 1 | 上传外观 | 三选一：**Live2D 模型**（选模型目录，容错在当前层 / 下一层 / 上一层找 `*.model3.json`，多个候选弹深色选择框）/ **3D 模型**（选 `.pmx` / `.gltf` / `.glb` 文件，或选含模型的目录，自动取第一个模型）/ **只有语音**（不做外观） |
-| 2 | 上传语音 | 选语音包目录（认 `meta.json` 或下一层 `vits/meta.json`）；显示采样率/说话人数/大小/G2P；选到 `.pth` 目录时给出转换命令 |
-| 3 | 卡片信息 | ID 实时校验、名字（留空用目录名）、副标题/作者、取景；显示自动带上的 `persona.txt` / `lines.json` |
-| 4 | 检查素材 | 后台把素材组装到 `%TEMP%\cardstudio-wizard-*`（同卷硬链接、跨卷复制）→ 带 `fmt` / `pmx` / `live2d_hint` 校验 → 复用 `IssuesView` 显示报告；v2.2 起摘要区多一行角色语言（见下）；红错锁下一步；可选折叠区「绑定 Live2D 模型」 |
-| 5 | 打包完成 | 选输出位置（默认素材目录同级 + `<id>.lcard`，目录不存在可一键创建）→ 字节进度 / 取消 → 成功后短暂停留再进结果页 |
+| 1 | 上传外观 | 三选一：**Live2D 模型**（选模型目录，容错在当前层 / 下一层 / 上一层找 `*.model3.json`，多个候选弹深色选择框）/ **3D 模型**（选 `.pmx` / `.gltf` / `.glb` 文件，或选含模型的目录，自动取第一个模型）/ **只有语音**（不做外观）。选择器是「主按钮 + 一个小字次要入口」：3D = 「选择模型文件…」+「选择文件夹…」，Live2D = 「选择文件夹…」+「重新识别」，只有语音 = 隐藏选择器、只显示「这张卡不做外观」 |
+| 2 | 上传语音 | 主按钮选语音包目录（认 `meta.json` 或下一层 `vits/meta.json`），小字「重新检测」；子卡片里显示采样率/说话人数/大小/G2P；选到 `.pth` 目录时给出转换命令 |
+| 3 | 卡片信息 | ID 实时校验、名字（留空用目录名）、副标题/作者 收在子卡片里，取景分段按钮在卡片下方；显示自动带上的 `persona.txt` / `lines.json` |
+| 4 | 检查素材 | 后台把素材组装到 `%TEMP%\cardstudio-wizard-*`（同卷硬链接、跨卷复制）→ 带 `fmt` / `pmx` / `live2d_hint` 校验 → 复用 `IssuesView`。版式自上而下 = **结论卡**（结论句 + 错误/警告/提示计数 + 三轨 chip + 一行进度/指引；`IssuesView(compact=True)` 的摘要）→ 检查对象 / 模型概况 / 角色语言行 → 「问题与提示」issue 列表 → 分隔线 → 可选折叠区「绑定 Live2D 模型」；红错锁下一步 |
+| 5 | 打包完成 | 摘要子卡片（外观 / 语音 / 卡片 / Live2D 绑定）→ 输出位置（默认素材目录同级 + `<id>.lcard`，目录不存在可一键创建）+「另存为…」→ 字节进度 / 取消打包 → 成功后短暂停留再进结果页 |
 
 状态只有一份：所有输入都绑 `PackTab` 的 `StringVar`，校验/打包/复校任务也都在
 `PackTab`，向导只做视图、门禁和选择框；关掉向导再打开输入不丢。打包结束后
@@ -74,7 +81,7 @@ $py='D:\VITS更新计划\4_训练工具\vits-upgrade\.venv\Scripts\python.exe'
 
 ### 第 4 步「角色语言」一行（v2.2）
 
-第 4 步摘要区（「模型概况」与「可以打包」之间）读取 `validate()` 报告里的可选键
+第 4 步结论卡下方的摘要区（「模型概况」之后）读取 `validate()` 报告里的可选键
 `language = {"voice","persona","lines","consistent","declared"}`（仅 v3 卡带；v2 旧卡没有
 该键、无语音卡 `voice=None` 时都不显示，兼容旧 core 报告）。按 `consistent` / `voice` 只做展示：
 
@@ -89,7 +96,7 @@ $py='D:\VITS更新计划\4_训练工具\vits-upgrade\.venv\Scripts\python.exe'
 
 ### 第 4 步「可选：绑定 Live2D 模型」（默认收起）
 
-- 收起时只显示一行状态：`已匹配 hk416_src（可信度高）` / `有 N 个候选，点开选择` /
+- 位于第 4 步问题列表下方（整行可点展开）；收起时只显示一行状态：`已匹配 hk416_src（可信度高）` / `有 N 个候选，点开选择` /
   `没有可信匹配` / `没有绑定`。不填模型库目录就完全跳过，不报错、不挡下一步。
 - 展开后可输入 / 选择 Live2D 模型库目录（`live2dkit.scan_library` + `match`，用
   当前卡片 id/name 与 hint 匹配）。只有一个 high/medium 候选时自动选中；多候选、
@@ -103,12 +110,13 @@ $py='D:\VITS更新计划\4_训练工具\vits-upgrade\.venv\Scripts\python.exe'
 
 ### 结果页
 
-只保留结论 + 产物路径 / 大小 / 条目数 + 「打开所在文件夹」「完成」两个按钮；模型概况、
-贴图、动作覆盖、校验计数与提示都收进默认收起的「详情」折叠。若有 Live2D 绑定，
-详情块里额外显示 `bindings.json` 路径。
+只保留结论（✓ 打包成功 + 一句话）+ 产物信息卡（产物路径一整行；文件大小 / 条目数
+并排成两个关键数字；有 Live2D 绑定时显示 `bindings.json` 路径）+ 底部「打开所在文件夹」
+（主按钮）与「完成」；模型概况、贴图、动作覆盖、校验计数与提示都收进默认收起的「详情」
+折叠。
 
-步骤条：已完成 = `ACCENT` 实心圆，当前 = `ACCENT` 描边环，未开始 = `LINE` 描边 +
-`TEXT_DIM`；点已完成的圆点可以跳回去改，「上一步」在红错时也可用。
+步骤条：当前 = `ACCENT` 实心圆 + `ACCENT` 标签，已完成 = `OK_BG` 圆 + `ACCENT` 数字，
+未开始 = `PANEL_2` 圆 + `TEXT_DIM`；点已完成的圆点可以跳回去改，「上一步」在红错时也可用。
 
 ## 冒烟（无人值守，都是退出码 0 为通过）
 

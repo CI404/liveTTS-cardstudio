@@ -48,13 +48,14 @@ def px(value: int | float) -> int:
 BG = "#0E1016"          # 页面底
 PANEL = "#161A22"       # 卡片
 PANEL_2 = "#1B2029"     # 次级卡片 / hover
-LINE = "#22262F"        # 分隔线、边框
+LINE = "#252A35"        # 分隔线、边框
 ACCENT = "#5FD3A0"      # 主色（薄荷绿）
+ACCENT_HI = "#74DFB0"   # 主色 hover（比常态略亮）
 ACCENT_DK = "#3FA97C"   # 主色按下态
 ON_ACCENT = "#0E1016"   # 主色上的文字
 TEXT = "#EDEFF5"        # 主文字
-TEXT_SUB = "#8A93A6"    # 次文字
-TEXT_DIM = "#6B7385"    # 弱文字
+TEXT_SUB = "#98A2B6"    # 次文字（深色底上 ≥ 5.5:1，正文/说明用）
+TEXT_DIM = "#7E889B"    # 弱文字（原先 3.6:1 太糊，提到 ≈ 4.8:1）
 ERROR = "#FF7A7A"       # 错误（深色底要提亮）
 ERROR_BG = "#2A1518"
 WARN = "#E8C26A"        # 警告
@@ -116,6 +117,7 @@ NEUTRAL_BG = PANEL_2
 FONT_UI = FAMILY
 H1: tuple = (FONT_UI, 15, "bold")
 H2: tuple = (FONT_UI, 11, "bold")
+H3: tuple = (FONT_UI, 10, "bold")
 BODY: tuple = (FONT_UI, 10)
 SMALL: tuple = (FONT_UI, 9)
 MONO: tuple = (MONO_FAMILY, 9)
@@ -123,13 +125,14 @@ MONO: tuple = (MONO_FAMILY, 9)
 
 def use_family(family: str, mono_family: str | None = None) -> None:
     """app.py 选好字体后调用，刷新所有字体常量（含等宽字体）。"""
-    global FAMILY, MONO_FAMILY, FONT_UI, H1, H2, BODY, SMALL, MONO
+    global FAMILY, MONO_FAMILY, FONT_UI, H1, H2, H3, BODY, SMALL, MONO
     FAMILY = family or FAMILY
     if mono_family:
         MONO_FAMILY = mono_family
     FONT_UI = FAMILY
     H1 = (FAMILY, 15, "bold")
     H2 = (FAMILY, 11, "bold")
+    H3 = (FAMILY, 10, "bold")
     BODY = (FAMILY, 10)
     SMALL = (FAMILY, 9)
     MONO = (MONO_FAMILY, 9)
@@ -229,6 +232,7 @@ __all__ = [
     "PANEL_2",
     "LINE",
     "ACCENT",
+    "ACCENT_HI",
     "ACCENT_DK",
     "ON_ACCENT",
     "TEXT",
@@ -263,6 +267,7 @@ __all__ = [
     "FONT_UI",
     "H1",
     "H2",
+    "H3",
     "BODY",
     "SMALL",
     "MONO",

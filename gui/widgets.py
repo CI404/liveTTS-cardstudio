@@ -351,7 +351,12 @@ class _CanvasButton(tk.Canvas):
                 return theme.LINE, theme.TEXT_DIM, theme.LINE
             return theme.PANEL, theme.TEXT_DIM, theme.LINE
         if self._tone == "accent":
-            fill = theme.ACCENT_DK if (self._hover or self._pressed) else theme.ACCENT
+            if self._pressed:
+                fill = theme.ACCENT_DK
+            elif self._hover:
+                fill = theme.ACCENT_HI
+            else:
+                fill = theme.ACCENT
             return fill, theme.ON_ACCENT, fill
         if self._tone == "danger":
             fill = theme.ERROR_BG if not self._hover else theme.ERROR_BG
@@ -516,6 +521,117 @@ class GhostButton(_CanvasButton):
         kw.setdefault("height", 32)
         kw.setdefault("padx", 14)
         super().__init__(master, text=text, command=command, **kw)
+
+
+class LinkButton(tk.Label):
+    """低权重文字按钮：无底色无边框，hover 才亮成主色。
+
+    用于「或选择文件夹…」「重新识别」「取消」这类次要动作：不和主按钮抢注意力，
+    但仍然是可点击的（与普通说明文字用颜色/光标区分）。接口兼容
+    ``configure(text=..., command=...)`` / ``invoke()`` / ``cget('text')``。
+    """
+
+    def __init__(
+        self,
+        master,
+        text: str = "",
+        command=None,
+        *,
+        font=None,
+        fg: str | None = None,
+        hover_fg: str | None = None,
+        surface: str | None = None,
+    ):
+        self._surface = surface or surface_of(master)
+        self._base_fg = fg or theme.TEXT_SUB
+        self._hover_fg = hover_fg or theme.ACCENT
+        self._command = command
+        self._enabled = True
+        self._hovering = False
+        super().__init__(
+            master,
+            text=str(text),
+            bg=self._surface,
+            fg=self._base_fg,
+            font=font or theme.BODY,
+            cursor="hand2" if callable(command) else "arrow",
+            anchor="w",
+            takefocus=0,
+        )
+        self.bind("<Button-1>", self._on_click)
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+
+    # -- 事件 -----------------------------------------------------------
+
+    def _on_click(self, _event=None):
+        return self.invoke()
+
+    def _on_enter(self, _event=None) -> None:
+        self._hovering = True
+        if self._enabled:
+            try:
+                super().configure(fg=self._hover_fg)
+            except tk.TclError:
+                pass
+
+    def _on_leave(self, _event=None) -> None:
+        self._hovering = False
+        try:
+            super().configure(fg=self._base_fg)
+        except tk.TclError:
+            pass
+
+    # -- 接口 -----------------------------------------------------------
+
+    def invoke(self):
+        if self._enabled and callable(self._command):
+            return self._command()
+        return None
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = bool(enabled)
+        try:
+            super().configure(
+                fg=self._base_fg if self._enabled else theme.TEXT_DIM,
+                cursor="hand2" if (self._enabled and callable(self._command)) else "arrow",
+            )
+        except tk.TclError:
+            pass
+
+    def state(self, spec=None):
+        if spec is None:
+            return () if self._enabled else ("disabled",)
+        flags = list(spec) if isinstance(spec, (list, tuple, set)) else [spec]
+        for flag in flags:
+            if flag == "disabled":
+                self.set_enabled(False)
+            elif flag == "!disabled":
+                self.set_enabled(True)
+        return self.state()
+
+    def configure(self, cnf=None, **kw):  # noqa: D401 - tkinter 约定同名
+        command = kw.pop("command", None)
+        if command is not None:
+            self._command = command
+            try:
+                super().configure(cursor="hand2" if callable(command) else "arrow")
+            except tk.TclError:
+                pass
+        fg = kw.pop("fg", None)
+        if fg is None:
+            fg = kw.pop("foreground", None)
+        if fg is not None:
+            self._base_fg = fg
+            try:
+                super().configure(fg=self._hover_fg if self._hovering else fg)
+            except tk.TclError:
+                pass
+        if cnf is not None:
+            super().configure(cnf)
+        if kw:
+            super().configure(**kw)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -1443,6 +1559,7 @@ __all__ = [
     "RoundedCard",
     "PrimaryButton",
     "GhostButton",
+    "LinkButton",
     "Pill",
     "ChipFlow",
     "SegmentedTabs",

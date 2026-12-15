@@ -14,9 +14,11 @@
   ``controller.id_problem()``，输出路径问 ``controller.output_problem()``，
   错误/警告计数问 ``controller.issues.counts()``。
 
-视觉沿用 ``theme.py`` 色板与 ``widgets.py`` 自绘控件；步骤条状态只用主题色表达：
-已完成 = ACCENT 实心圆 + ON_ACCENT 数字，当前 = ACCENT 描边环，未开始 = LINE 描边 +
-TEXT_DIM。
+视觉沿用 ``theme.py`` 色板与 ``widgets.py`` 自绘控件。布局约定：顶部一条窄的
+「打包角色卡 + 5 步步骤条」（只有数字 + 短标签）；每步内容是一张卡片，卡片里
+先给「第 X 步 · 共 5 步 / 标题 / 一句话说明」，再放语义子卡片；底部固定
+「取消 / 上一步 / 下一步（主按钮）」。步骤条状态：当前 = ACCENT 实心圆 +
+ACCENT 加粗标签，已完成 = OK_BG 圆 + ACCENT 数字，未开始 = PANEL_2 圆 + TEXT_DIM。
 """
 
 from __future__ import annotations
@@ -54,14 +56,17 @@ except ImportError:  # pragma: no cover
     )
 
 
-#: (序号, 标题, 步骤条说明)
+#: (序号, 标题, 本步的一句话说明)；步骤条只显示「数字 + 标题」，说明只在当前页标题下出现
 STEPS = (
-    (1, "上传外观", "选 Live2D / 3D 模型，或只打语音"),
-    (2, "上传语音", "选择含 meta.json 和 .ms 的语音包"),
-    (3, "卡片信息", "填 ID 和名字，选画面取景"),
-    (4, "检查素材", "自动校验，确认没有红色错误"),
-    (5, "打包完成", "生成 .lcard 文件"),
+    (1, "上传外观", "选择外观类型和模型；没有外观也可以只打语音卡。"),
+    (2, "上传语音", "选择语音包文件夹；选含 vits/ 的素材根目录也认。"),
+    (3, "卡片信息", "填 ID 和名字；ID 会作为安装目录名，名字可留空。"),
+    (4, "检查素材", "自动检查素材，确认没有红色错误后就能继续。"),
+    (5, "打包完成", "选输出位置后开始打包；打包中可以取消。"),
 )
+
+#: 内容区正文可用宽度（设计像素）；窗口固定 880 宽，卡片内左右各留白后的约数
+_WRAP = 720
 
 #: 大卡实测 0.6 秒就能打完，成功后停 1.2 秒再说「完成」，避免进度条一闪而过。
 RESULT_PAUSE_MS = 1200
@@ -146,9 +151,6 @@ class PackWizard(tk.Toplevel):
         self._post_validate = False
         self._closing = False
         self._stepbar_cells: list[dict] = []
-        self._stepbar_wrap = 0
-        self._stepbar_pending = 0
-        self._stepbar_after = None
         self._hover_step = 0
         self._s3_report_token = None
         self._s3_issues: IssuesView | None = None
@@ -191,37 +193,20 @@ class PackWizard(tk.Toplevel):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
 
-        header = tk.Frame(self, bg=theme.BG)
-        header.grid(
+        # 顶栏：左边产品名，右边是精简步骤条（单行：圆点数字 + 短标签）
+        bar = widgets.RoundedCard(self, surface=theme.BG, fill=theme.PANEL, pad=(18, 10))
+        bar.grid(
             row=0, column=0, sticky="ew",
-            padx=theme.px(18), pady=(theme.px(12), theme.px(6)),
+            padx=theme.px(16), pady=(theme.px(14), theme.px(8)),
         )
-        header.grid_columnconfigure(0, weight=1)
-
-        left = tk.Frame(header, bg=theme.BG)
-        left.grid(row=0, column=0, sticky="w")
+        bar_body = bar.body
+        bar_body.grid_columnconfigure(1, weight=1)
         tk.Label(
-            left, text="打包角色卡", bg=theme.BG, fg=theme.TEXT, font=theme.H1, anchor="w"
-        ).pack(anchor="w")
-        tk.Label(
-            left, text="外观 + 语音分别上传，向导会组装成一张卡", bg=theme.BG,
-            fg=theme.TEXT_DIM, font=theme.SMALL, anchor="w",
-        ).pack(anchor="w")
-
-        right = tk.Frame(header, bg=theme.BG)
-        right.grid(row=0, column=1, sticky="e")
-        self._step_pill = widgets.Pill(
-            right, text="第 1 / 5 步", fg=theme.ACCENT, fill=theme.PANEL_2,
-            border=theme.ACCENT, font=theme.SMALL, height=24, padx=10,
-            surface=theme.BG,
-        )
-        self._step_pill.pack(side="left")
-        self._step_name = tk.Label(
-            right, text="", bg=theme.BG, fg=theme.TEXT_SUB, font=theme.H2, anchor="e"
-        )
-        self._step_name.pack(side="left", padx=(theme.px(10), 0))
-
-        self._build_stepbar()
+            bar_body, text="打包角色卡", bg=theme.PANEL, fg=theme.TEXT,
+            font=theme.ui_font(12, bold=True), anchor="w",
+        ).grid(row=0, column=0, sticky="w", padx=(0, theme.px(20)))
+        self._build_stepbar(bar_body).grid(row=0, column=1, sticky="ew")
+        self._bar = bar
 
         card = widgets.RoundedCard(self, pad=(20, 12))
         card.grid(
@@ -234,59 +219,42 @@ class PackWizard(tk.Toplevel):
 
         self._build_footer()
 
-    def _build_stepbar(self) -> None:
-        card = widgets.RoundedCard(self, surface=theme.BG, fill=theme.PANEL, pad=(16, 10))
-        card.grid(
-            row=1, column=0, sticky="ew",
-            padx=theme.px(16), pady=(theme.px(2), theme.px(6)),
-        )
-        body = card.body
-        self._stepbar_body = body
+    def _build_stepbar(self, parent) -> tk.Frame:
+        steps = tk.Frame(parent, bg=theme.PANEL)
+        self._stepbar_body = steps
         for index in range(len(STEPS)):
-            body.grid_columnconfigure(index, weight=1, uniform="steps")
+            steps.grid_columnconfigure(index * 2, weight=1, uniform="steps")
 
-        circle_size = theme.px(28)
-        for index, (number, title, sub) in enumerate(STEPS):
-            cell = tk.Frame(body, bg=theme.PANEL)
-            cell.grid(row=0, column=index, sticky="new", padx=(0, 0))
-
-            top = tk.Frame(cell, bg=theme.PANEL, height=circle_size)
-            top.pack(fill="x")
+        circle_size = theme.px(26)
+        for index, (number, title, _desc) in enumerate(STEPS):
+            cell = tk.Frame(steps, bg=theme.PANEL)
+            cell.grid(row=0, column=index * 2, sticky="ew")
+            group = tk.Frame(cell, bg=theme.PANEL)
+            group.pack(anchor="center")
+            top = tk.Frame(group, bg=theme.PANEL, height=circle_size, width=circle_size)
+            top.pack(side="left")
             top.pack_propagate(False)
-            left_line = tk.Frame(top, bg=theme.LINE, height=1)
-            left_line.place(x=0, y=max(0, circle_size // 2), relwidth=0.5, height=1)
-            right_line = tk.Frame(top, bg=theme.LINE, height=1)
-            right_line.place(relx=0.5, y=max(0, circle_size // 2), relwidth=0.5, height=1)
-
             circle = tk.Canvas(
                 top, width=circle_size, height=circle_size, bg=theme.PANEL,
                 highlightthickness=0, bd=0, takefocus=0,
             )
-            circle.place(relx=0.5, rely=0.5, anchor="center")
+            circle.pack()
 
             title_label = tk.Label(
-                cell, text=title, bg=theme.PANEL, fg=theme.TEXT_DIM,
-                font=theme.ui_font(10, bold=True), anchor="center", justify="center",
+                group, text=title, bg=theme.PANEL, fg=theme.TEXT_DIM,
+                font=theme.ui_font(10, bold=True), anchor="w",
             )
-            title_label.pack(fill="x", pady=(theme.px(6), 0))
-            sub_label = tk.Label(
-                cell, text=sub, bg=theme.PANEL, fg=theme.TEXT_DIM,
-                font=theme.SMALL, anchor="center", justify="center",
-                wraplength=theme.px(140),
-            )
-            sub_label.pack(fill="x", pady=(theme.px(2), 0))
+            title_label.pack(side="left", padx=(theme.px(7), 0))
 
             item = {
                 "cell": cell,
+                "group": group,
                 "top": top,
-                "left": left_line,
-                "right": right_line,
                 "circle": circle,
                 "title": title_label,
-                "sub": sub_label,
             }
             self._stepbar_cells.append(item)
-            for widget in (cell, top, circle, title_label, sub_label):
+            for widget in (cell, group, top, circle, title_label):
                 widget.bind(
                     "<Button-1>",
                     lambda _e, i=index: self._on_step_click(i),
@@ -299,33 +267,44 @@ class PackWizard(tk.Toplevel):
                     "<Leave>",
                     lambda _e, i=index: self._on_step_hover(i, False),
                 )
-        self._stepbar_body.bind("<Configure>", self._on_stepbar_configure)
+            if index < len(STEPS) - 1:
+                tk.Label(
+                    steps, text="›", bg=theme.PANEL, fg=theme.TEXT_DIM,
+                    font=theme.BODY, anchor="center",
+                ).grid(
+                    row=0, column=index * 2 + 1,
+                    padx=(theme.px(4), theme.px(4)),
+                )
         self._update_stepbar()
+        return steps
 
     def _build_footer(self) -> None:
         self._footer = tk.Frame(self, bg=theme.BG)
         self._footer.grid(
             row=3, column=0, sticky="ew",
-            padx=theme.px(16), pady=(0, theme.px(12)),
+            padx=theme.px(18), pady=(0, theme.px(14)),
         )
         self._footer.grid_columnconfigure(1, weight=1)
 
-        self._cancel_btn = widgets.GhostButton(
-            self._footer, text="取消", command=self._on_cancel, height=34, padx=18
+        self._cancel_btn = widgets.LinkButton(
+            self._footer, text="取消", command=self._on_cancel, font=theme.BODY,
+            hover_fg=theme.TEXT,
         )
-        self._cancel_btn.grid(row=0, column=0, sticky="w")
+        self._cancel_btn.grid(row=0, column=0, sticky="w", padx=(theme.px(4), 0))
         self._hint_label = tk.Label(
             self._footer, text="", bg=theme.BG, fg=theme.TEXT_DIM,
             font=theme.SMALL, anchor="w", justify="left",
             wraplength=theme.px(430),
         )
-        self._hint_label.grid(row=0, column=1, sticky="w", padx=(theme.px(14), theme.px(10)))
-        self._prev_btn = widgets.GhostButton(
-            self._footer, text="上一步", command=self._on_prev, height=34, padx=18
+        self._hint_label.grid(
+            row=0, column=1, sticky="w", padx=(theme.px(18), theme.px(12))
         )
-        self._prev_btn.grid(row=0, column=2, padx=(0, theme.px(8)))
+        self._prev_btn = widgets.GhostButton(
+            self._footer, text="上一步", command=self._on_prev, height=40, padx=20
+        )
+        self._prev_btn.grid(row=0, column=2, padx=(0, theme.px(10)))
         self._next_btn = widgets.PrimaryButton(
-            self._footer, text="下一步", command=self._on_next, height=34, padx=20
+            self._footer, text="下一步", command=self._on_next, height=42, padx=26
         )
         self._next_btn.grid(row=0, column=3)
 
@@ -334,17 +313,25 @@ class PackWizard(tk.Toplevel):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _heading(parent, title: str, sub: str = "") -> tk.Frame:
-        box = tk.Frame(parent, bg=theme.PANEL)
+    def _page_head(parent, step: int) -> tk.Frame:
+        """每步的标题区：步骤眉题 + 大标题 + 一行说明（说明只在当前页出现一次）。"""
+        head = tk.Frame(parent, bg=theme.PANEL)
+        head.grid_columnconfigure(0, weight=1)
         tk.Label(
-            box, text=title, bg=theme.PANEL, fg=theme.TEXT, font=theme.H2, anchor="w"
-        ).pack(anchor="w")
-        if sub:
+            head, text=f"第 {step} 步 · 共 {len(STEPS)} 步", bg=theme.PANEL,
+            fg=theme.ACCENT, font=theme.ui_font(9, bold=True), anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+        tk.Label(
+            head, text=STEPS[step - 1][1], bg=theme.PANEL, fg=theme.TEXT,
+            font=theme.H1, anchor="w",
+        ).grid(row=1, column=0, sticky="w", pady=(theme.px(2), 0))
+        desc = STEPS[step - 1][2]
+        if desc:
             tk.Label(
-                box, text=sub, bg=theme.PANEL, fg=theme.TEXT_DIM, font=theme.SMALL,
-                anchor="w", justify="left", wraplength=theme.px(600),
-            ).pack(anchor="w", pady=(theme.px(2), 0))
-        return box
+                head, text=desc, bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.BODY,
+                anchor="w", justify="left", wraplength=theme.px(_WRAP),
+            ).grid(row=2, column=0, sticky="w", pady=(theme.px(4), 0))
+        return head
 
     def _step_frame(self) -> tk.Frame:
         frame = tk.Frame(self._content, bg=theme.PANEL)
@@ -352,32 +339,21 @@ class PackWizard(tk.Toplevel):
         return frame
 
     @staticmethod
-    def _status_box(parent) -> tuple[tk.Frame, tk.Label, tk.Label]:
-        box = tk.Frame(parent, bg=theme.PANEL_2)
-        box.grid_columnconfigure(0, weight=1)
-        head = tk.Label(
-            box, text="", bg=theme.PANEL_2, fg=theme.TEXT, font=theme.BODY,
-            anchor="w", justify="left", wraplength=theme.px(590),
+    def _sub_card(parent, *, pad: tuple[int, int] = (16, 14)) -> widgets.RoundedCard:
+        """内容区里的语义子卡片：比外卡片亮一档的底色 + 1px 边框。"""
+        return widgets.RoundedCard(
+            parent, surface=theme.PANEL, fill=theme.PANEL_2, border=theme.LINE,
+            pad=pad,
         )
-        head.grid(row=0, column=0, sticky="ew", padx=theme.px(14), pady=(theme.px(12), theme.px(4)))
-        detail = tk.Label(
-            box, text="", bg=theme.PANEL_2, fg=theme.TEXT_SUB, font=theme.SMALL,
-            anchor="w", justify="left", wraplength=theme.px(590),
-        )
-        detail.grid(row=1, column=0, sticky="ew", padx=theme.px(14), pady=(0, theme.px(12)))
-        return box, head, detail
 
     # ---- 第 1 步：上传外观 --------------------------------------------
 
     def _build_step_1(self) -> tk.Frame:
         frame = self._step_frame()
-        self._heading(
-            frame, "上传外观",
-            "先选你有哪些外观；没有外观也可以只打语音卡。",
-        ).grid(row=0, column=0, sticky="w")
+        self._page_head(frame, 1).grid(row=0, column=0, sticky="ew")
 
         type_row = tk.Frame(frame, bg=theme.PANEL)
-        type_row.grid(row=1, column=0, sticky="w", pady=(theme.px(12), 0))
+        type_row.grid(row=1, column=0, sticky="w", pady=(theme.px(14), 0))
         tk.Label(
             type_row, text="外观类型", bg=theme.PANEL, fg=theme.TEXT_SUB,
             font=theme.SMALL, anchor="w",
@@ -393,9 +369,15 @@ class PackWizard(tk.Toplevel):
             surface=theme.PANEL,
         ).pack(side="left")
 
-        row = tk.Frame(frame, bg=theme.PANEL)
+        card = self._sub_card(frame)
+        self._s1_card = card
+        card.grid(row=2, column=0, sticky="ew", pady=(theme.px(12), 0))
+        body = card.body
+        body.grid_columnconfigure(0, weight=1)
+
+        row = tk.Frame(body, bg=theme.PANEL_2)
         self._s1_row = row
-        row.grid(row=2, column=0, sticky="ew", pady=(theme.px(12), 0))
+        row.grid(row=0, column=0, columnspan=2, sticky="ew")
         row.grid_columnconfigure(0, weight=1)
         self._s1_entry = widgets.DarkEntry(
             row, textvariable=self.controller.src_var, font=theme.BODY
@@ -403,35 +385,50 @@ class PackWizard(tk.Toplevel):
         self._s1_entry.grid(row=0, column=0, sticky="ew", padx=(0, theme.px(8)))
         self._s1_entry.bind("<Return>", lambda _e: self._rescan_appearance())
         self._s1_pick_btn = widgets.PrimaryButton(
-            row, text="选择文件夹…", command=self._browse_appearance, height=36, padx=16
+            row, text="选择文件夹…", command=self._browse_appearance, height=38, padx=20
         )
-        self._s1_pick_btn.grid(row=0, column=1, padx=(0, theme.px(8)))
-        self._s1_alt_btn = widgets.GhostButton(
-            row, text="重新识别", command=self._rescan_appearance, height=36
-        )
-        self._s1_alt_btn.grid(row=0, column=2)
+        self._s1_pick_btn.grid(row=0, column=1)
 
-        box, self._s1_status, self._s1_detail = self._status_box(frame)
-        box.grid(row=3, column=0, sticky="ew", pady=(theme.px(16), 0))
-        self._s1_note = tk.Label(
-            frame, text="", bg=theme.PANEL, fg=theme.TEXT_DIM, font=theme.SMALL,
-            anchor="w", justify="left", wraplength=theme.px(600),
+        self._s1_status = tk.Label(
+            body, text="", bg=theme.PANEL_2, fg=theme.TEXT_SUB, font=theme.H3,
+            anchor="w", justify="left", wraplength=theme.px(_WRAP - 40),
         )
-        self._s1_note.grid(row=4, column=0, sticky="ew", pady=(theme.px(10), 0))
+        self._s1_status.grid(row=1, column=0, sticky="ew", pady=(theme.px(12), 0))
+        self._s1_alt_btn = widgets.LinkButton(
+            body, text="重新识别", command=self._rescan_appearance,
+            font=theme.SMALL, surface=theme.PANEL_2,
+        )
+        self._s1_alt_btn.grid(
+            row=1, column=1, sticky="e", padx=(theme.px(12), 0),
+            pady=(theme.px(12), 0),
+        )
+        self._s1_detail = tk.Label(
+            body, text="", bg=theme.PANEL_2, fg=theme.TEXT_SUB, font=theme.SMALL,
+            anchor="w", justify="left", wraplength=theme.px(_WRAP - 20),
+        )
+        self._s1_detail.grid(
+            row=2, column=0, columnspan=2, sticky="ew", pady=(theme.px(4), 0)
+        )
+        self._s1_note = tk.Label(
+            frame, text="", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
+            anchor="w", justify="left", wraplength=theme.px(_WRAP),
+        )
+        self._s1_note.grid(row=3, column=0, sticky="ew", pady=(theme.px(10), 0))
         return frame
 
     # ---- 第 2 步：上传语音 --------------------------------------------
 
     def _build_step_2(self) -> tk.Frame:
         frame = self._step_frame()
-        self._heading(
-            frame, "上传语音",
-            "选择语音包文件夹（里面有 meta.json + text2dur.ms + mel2wav.ms）；"
-            "选整个素材根目录让 vits/ 在下一层也认。",
-        ).grid(row=0, column=0, sticky="w")
+        self._page_head(frame, 2).grid(row=0, column=0, sticky="ew")
 
-        row = tk.Frame(frame, bg=theme.PANEL)
-        row.grid(row=1, column=0, sticky="ew", pady=(theme.px(14), 0))
+        card = self._sub_card(frame)
+        card.grid(row=1, column=0, sticky="ew", pady=(theme.px(14), 0))
+        body = card.body
+        body.grid_columnconfigure(0, weight=1)
+
+        row = tk.Frame(body, bg=theme.PANEL_2)
+        row.grid(row=0, column=0, columnspan=2, sticky="ew")
         row.grid_columnconfigure(0, weight=1)
         self._s2_entry = widgets.DarkEntry(
             row, textvariable=self.controller.voice_var, font=theme.BODY
@@ -439,31 +436,49 @@ class PackWizard(tk.Toplevel):
         self._s2_entry.grid(row=0, column=0, sticky="ew", padx=(0, theme.px(8)))
         self._s2_entry.bind("<Return>", lambda _e: self._rescan_voice())
         widgets.PrimaryButton(
-            row, text="选择文件夹…", command=self._browse_voice, height=36, padx=16
-        ).grid(row=0, column=1, padx=(0, theme.px(8)))
-        widgets.GhostButton(
-            row, text="重新检测", command=self._rescan_voice, height=36
-        ).grid(row=0, column=2)
+            row, text="选择文件夹…", command=self._browse_voice, height=38, padx=20
+        ).grid(row=0, column=1)
 
-        box, self._s2_status, self._s2_detail = self._status_box(frame)
-        box.grid(row=2, column=0, sticky="ew", pady=(theme.px(16), 0))
-        self._s2_auto_btn = widgets.GhostButton(
-            frame, text="改用第 1 步目录里的 vits/", command=self._use_auto_voice,
-            height=30,
+        self._s2_status = tk.Label(
+            body, text="", bg=theme.PANEL_2, fg=theme.TEXT_SUB, font=theme.H3,
+            anchor="w", justify="left", wraplength=theme.px(_WRAP - 40),
         )
-        self._s2_auto_btn.grid(row=3, column=0, sticky="w", pady=(theme.px(8), 0))
+        self._s2_status.grid(row=1, column=0, sticky="ew", pady=(theme.px(12), 0))
+        widgets.LinkButton(
+            body, text="重新检测", command=self._rescan_voice,
+            font=theme.SMALL, surface=theme.PANEL_2,
+        ).grid(
+            row=1, column=1, sticky="e", padx=(theme.px(12), 0),
+            pady=(theme.px(12), 0),
+        )
+        self._s2_detail = tk.Label(
+            body, text="", bg=theme.PANEL_2, fg=theme.TEXT_SUB, font=theme.SMALL,
+            anchor="w", justify="left", wraplength=theme.px(_WRAP - 20),
+        )
+        self._s2_detail.grid(
+            row=2, column=0, columnspan=2, sticky="ew", pady=(theme.px(4), 0)
+        )
+        self._s2_auto_btn = widgets.LinkButton(
+            body, text="改用第 1 步目录里的 vits/", command=self._use_auto_voice,
+            font=theme.SMALL, surface=theme.PANEL_2,
+        )
+        self._s2_auto_btn.grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(theme.px(8), 0)
+        )
         self._s2_auto_btn.grid_remove()
 
-        self._s2_guide_box = tk.Frame(frame, bg=theme.PANEL_2)
-        self._s2_guide_box.grid(row=4, column=0, sticky="ew", pady=(theme.px(10), 0))
-        self._s2_guide_box.grid_columnconfigure(0, weight=1)
+        self._s2_guide_box = widgets.RoundedCard(
+            frame, surface=theme.PANEL, fill=theme.WARN_BG,
+            border=theme.WARN_BG, pad=(14, 10),
+        )
+        self._s2_guide_box.grid(row=2, column=0, sticky="ew", pady=(theme.px(10), 0))
+        guide_body = self._s2_guide_box.body
+        guide_body.grid_columnconfigure(0, weight=1)
         self._s2_guide = tk.Label(
-            self._s2_guide_box, text="", bg=theme.PANEL_2, fg=theme.WARN, font=theme.SMALL,
-            anchor="w", justify="left", wraplength=theme.px(590),
+            guide_body, text="", bg=theme.WARN_BG, fg=theme.WARN, font=theme.SMALL,
+            anchor="w", justify="left", wraplength=theme.px(_WRAP - 30),
         )
-        self._s2_guide.grid(
-            row=0, column=0, sticky="ew", padx=theme.px(14), pady=theme.px(10)
-        )
+        self._s2_guide.grid(row=0, column=0, sticky="ew")
         self._s2_guide_box.grid_remove()
         return frame
 
@@ -471,66 +486,72 @@ class PackWizard(tk.Toplevel):
 
     def _build_step_3(self) -> tk.Frame:
         frame = self._step_frame()
-        frame.grid_columnconfigure(1, weight=1)
-        self._heading(
-            frame, "卡片信息", "ID 必填（会作为安装目录名）；名字留空时用素材目录名。"
-        ).grid(row=0, column=0, columnspan=2, sticky="w")
+        self._page_head(frame, 3).grid(row=0, column=0, sticky="ew")
+
+        card = self._sub_card(frame)
+        card.grid(row=1, column=0, sticky="ew", pady=(theme.px(14), 0))
+        body = card.body
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_columnconfigure(1, weight=1)
 
         tk.Label(
-            frame, text="ID", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
+            body, text="ID", bg=theme.PANEL_2, fg=theme.TEXT_SUB, font=theme.SMALL,
             anchor="w",
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(theme.px(8), theme.px(3)))
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, theme.px(4)))
         self._s3_id_entry = widgets.DarkEntry(
-            frame, textvariable=self.controller.id_var, font=theme.BODY
+            body, textvariable=self.controller.id_var, font=theme.BODY
         )
-        self._s3_id_entry.grid(row=2, column=0, columnspan=2, sticky="ew")
+        self._s3_id_entry.grid(row=1, column=0, columnspan=2, sticky="ew")
         self._s3_id_error = tk.Label(
-            frame, text="", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
-            anchor="w", justify="left", wraplength=theme.px(600),
+            body, text="", bg=theme.PANEL_2, fg=theme.TEXT_SUB, font=theme.SMALL,
+            anchor="w", justify="left", wraplength=theme.px(_WRAP - 20),
         )
         self._s3_id_error.grid(
-            row=3, column=0, columnspan=2, sticky="ew", pady=(theme.px(3), 0)
+            row=2, column=0, columnspan=2, sticky="ew", pady=(theme.px(4), 0)
         )
 
         tk.Label(
-            frame, text="名字", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
+            body, text="名字", bg=theme.PANEL_2, fg=theme.TEXT_SUB, font=theme.SMALL,
             anchor="w",
-        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(theme.px(8), theme.px(3)))
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(theme.px(14), theme.px(4)))
         self._s3_name_entry = widgets.DarkEntry(
-            frame, textvariable=self.controller.name_var, font=theme.BODY
+            body, textvariable=self.controller.name_var, font=theme.BODY
         )
-        self._s3_name_entry.grid(row=5, column=0, columnspan=2, sticky="ew")
+        self._s3_name_entry.grid(row=4, column=0, columnspan=2, sticky="ew")
         self._s3_name_hint = tk.Label(
-            frame, text="", bg=theme.PANEL, fg=theme.TEXT_DIM, font=theme.SMALL,
-            anchor="w", justify="left", wraplength=theme.px(600),
+            body, text="", bg=theme.PANEL_2, fg=theme.TEXT_DIM, font=theme.SMALL,
+            anchor="w", justify="left", wraplength=theme.px(_WRAP - 20),
         )
         self._s3_name_hint.grid(
-            row=6, column=0, columnspan=2, sticky="ew", pady=(theme.px(3), 0)
+            row=5, column=0, columnspan=2, sticky="ew", pady=(theme.px(4), 0)
         )
 
         tk.Label(
-            frame, text="副标题", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
+            body, text="副标题", bg=theme.PANEL_2, fg=theme.TEXT_SUB, font=theme.SMALL,
             anchor="w",
-        ).grid(row=7, column=0, sticky="w", pady=(theme.px(8), theme.px(3)))
+        ).grid(row=6, column=0, sticky="w", pady=(theme.px(14), theme.px(4)))
         tk.Label(
-            frame, text="作者", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
+            body, text="作者", bg=theme.PANEL_2, fg=theme.TEXT_SUB, font=theme.SMALL,
             anchor="w",
-        ).grid(row=7, column=1, sticky="w", padx=(theme.px(10), 0), pady=(theme.px(8), theme.px(3)))
+        ).grid(
+            row=6, column=1, sticky="w", padx=(theme.px(12), 0),
+            pady=(theme.px(14), theme.px(4)),
+        )
         self._s3_subtitle_entry = widgets.DarkEntry(
-            frame, textvariable=self.controller.subtitle_var, font=theme.BODY
+            body, textvariable=self.controller.subtitle_var, font=theme.BODY
         )
-        self._s3_subtitle_entry.grid(row=8, column=0, sticky="ew", padx=(0, theme.px(10)))
+        self._s3_subtitle_entry.grid(row=7, column=0, sticky="ew", padx=(0, theme.px(12)))
         self._s3_author_entry = widgets.DarkEntry(
-            frame, textvariable=self.controller.author_var, font=theme.BODY
+            body, textvariable=self.controller.author_var, font=theme.BODY
         )
-        self._s3_author_entry.grid(row=8, column=1, sticky="ew")
+        self._s3_author_entry.grid(row=7, column=1, sticky="ew")
 
         tk.Label(
             frame, text="取景", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
             anchor="w",
-        ).grid(row=9, column=0, columnspan=2, sticky="w", pady=(theme.px(8), theme.px(3)))
+        ).grid(row=2, column=0, sticky="w", pady=(theme.px(14), theme.px(6)))
         view_row = tk.Frame(frame, bg=theme.PANEL)
-        view_row.grid(row=10, column=0, columnspan=2, sticky="w")
+        view_row.grid(row=3, column=0, sticky="w")
         widgets.Segmented(
             view_row,
             self.controller.view_var,
@@ -539,11 +560,11 @@ class PackWizard(tk.Toplevel):
         ).pack(side="left")
 
         self._s3_optional = tk.Label(
-            frame, text="", bg=theme.PANEL, fg=theme.TEXT_DIM, font=theme.SMALL,
-            anchor="w", justify="left", wraplength=theme.px(600),
+            frame, text="", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
+            anchor="w", justify="left", wraplength=theme.px(_WRAP),
         )
         self._s3_optional.grid(
-            row=11, column=0, columnspan=2, sticky="ew", pady=(theme.px(8), 0)
+            row=4, column=0, sticky="ew", pady=(theme.px(10), 0)
         )
 
         self._traces.append(
@@ -560,52 +581,75 @@ class PackWizard(tk.Toplevel):
 
     def _build_step_4(self) -> tk.Frame:
         frame = self._step_frame()
-        frame.grid_rowconfigure(6, weight=1)
+        frame.grid_rowconfigure(4, weight=1)
 
-        head = tk.Frame(frame, bg=theme.PANEL)
+        head = self._page_head(frame, 4)
         head.grid(row=0, column=0, sticky="ew")
-        head.grid_columnconfigure(0, weight=1)
-        self._heading(
-            head, "检查素材", "自动校验临时组装的素材；红色错误必须清零。"
-        ).grid(row=0, column=0, sticky="w")
         widgets.GhostButton(
-            head, text="重新检查", command=self._revalidate_material, height=32
-        ).grid(row=0, column=1, sticky="e")
+            head, text="重新检查", command=self._revalidate_material,
+            height=32, padx=14,
+        ).grid(row=0, column=1, rowspan=2, sticky="ne", padx=(theme.px(12), 0))
 
-        # 这条要明确「验的是临时组装目录」，否则用户看到 %TEMP% 路径会困惑。
+        # 结论卡（第一个语义块）：结论句 + 计数 + 三轨 chip，下面一行放进度/指引。
+        card = self._sub_card(frame, pad=(16, 12))
+        card.grid(row=1, column=0, sticky="ew", pady=(theme.px(12), 0))
+        card_body = card.body
+        card_body.grid_columnconfigure(0, weight=1)
+        self._s4_issues = IssuesView(
+            frame, context="pack", compact=True,
+            summary_master=card_body, summary_surface=theme.PANEL_2,
+        )
+        self._s4_issues.summary.grid(row=0, column=0, sticky="ew")
+        self._s4_note = tk.Label(
+            card_body, text="", bg=theme.PANEL_2, fg=theme.TEXT_SUB, font=theme.SMALL,
+            anchor="w", justify="left", wraplength=theme.px(_WRAP - 20),
+        )
+        self._s4_note.grid(row=1, column=0, sticky="ew", pady=(theme.px(6), 0))
+        self._s4_note.grid_remove()
+
+        # 摘要区（第二个语义块）：检查对象 / 模型概况 / 语言行。
+        meta = tk.Frame(frame, bg=theme.PANEL)
+        meta.grid(row=2, column=0, sticky="ew", pady=(theme.px(12), 0))
+        meta.grid_columnconfigure(0, weight=1)
         self._s4_source = tk.Label(
-            frame, text="", bg=theme.PANEL, fg=theme.TEXT_DIM, font=theme.SMALL,
-            anchor="w", justify="left", wraplength=theme.px(600),
+            meta, text="", bg=theme.PANEL, fg=theme.TEXT_DIM, font=theme.SMALL,
+            anchor="w", justify="left", wraplength=theme.px(_WRAP),
         )
-        self._s4_source.grid(row=1, column=0, sticky="ew", pady=(theme.px(4), 0))
-
+        self._s4_source.grid(row=0, column=0, sticky="ew")
         self._s4_model = tk.Label(
-            frame, text="", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
-            anchor="w", justify="left", wraplength=theme.px(600),
+            meta, text="", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
+            anchor="w", justify="left", wraplength=theme.px(_WRAP),
         )
-        self._s4_model.grid(row=2, column=0, sticky="ew", pady=(theme.px(3), 0))
+        self._s4_model.grid(row=1, column=0, sticky="ew", pady=(theme.px(2), 0))
         self._s4_model.grid_remove()
 
         # v2.2 角色语言：只在 validate() 报告带 language 段且卡有语音时显示（旧路径不显示）。
         self._s4_language = tk.Label(
-            frame, text="", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
-            anchor="w", justify="left", wraplength=theme.px(600),
+            meta, text="", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
+            anchor="w", justify="left", wraplength=theme.px(_WRAP),
         )
-        self._s4_language.grid(row=3, column=0, sticky="ew", pady=(theme.px(4), 0))
+        self._s4_language.grid(row=2, column=0, sticky="ew", pady=(theme.px(2), 0))
         self._s4_language.grid_remove()
 
-        self._s4_note = tk.Label(
-            frame, text="", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
-            anchor="w", justify="left", wraplength=theme.px(600),
+        # 问题列表（第三个语义块）：Issue 行按 error → warning → info 排序渲染。
+        section = tk.Frame(frame, bg=theme.PANEL)
+        section.grid(row=3, column=0, sticky="ew", pady=(theme.px(14), theme.px(6)))
+        tk.Label(
+            section, text="问题与提示", bg=theme.PANEL, fg=theme.TEXT,
+            font=theme.H3, anchor="w",
+        ).pack(side="left")
+        self._s4_issues.grid(row=4, column=0, sticky="nsew")
+
+        tk.Frame(frame, bg=theme.LINE, height=1).grid(
+            row=5, column=0, sticky="ew", pady=(theme.px(8), 0)
         )
-        self._s4_note.grid(row=4, column=0, sticky="ew", pady=(theme.px(6), 0))
 
         # 可选：绑定 Live2D 模型（默认收起；不填目录 = 完全跳过，不影响下一步）
         self._s4_fold = widgets.Fold(
             frame, title="可选：绑定 Live2D 模型", surface=theme.PANEL,
             body_surface=theme.PANEL,
         )
-        self._s4_fold.grid(row=5, column=0, sticky="ew", pady=(theme.px(6), 0))
+        self._s4_fold.grid(row=6, column=0, sticky="ew", pady=(theme.px(8), 0))
         fold_body = self._s4_fold.body
 
         lib_row = tk.Frame(fold_body, bg=theme.PANEL)
@@ -658,49 +702,41 @@ class PackWizard(tk.Toplevel):
         )
         self._s4_unbind_btn.pack(side="left")
         self._s4_unbind_btn.pack_forget()
-
-        box = tk.Frame(frame, bg=theme.PANEL)
-        box.grid(row=6, column=0, sticky="nsew", pady=(theme.px(8), 0))
-        box.grid_rowconfigure(0, weight=1)
-        box.grid_columnconfigure(0, weight=1)
-        self._s4_issues = IssuesView(box, context="pack")
-        self._s4_issues.grid(row=0, column=0, sticky="nsew")
         return frame
 
     # ---- 第 5 步：打包完成 --------------------------------------------
 
     def _build_step_5(self) -> tk.Frame:
         frame = self._step_frame()
-        self._heading(
-            frame, "打包完成", "选输出位置后点「开始打包」；打包中也可以取消（取消是安全的）。"
-        ).grid(row=0, column=0, sticky="w")
+        self._page_head(frame, 5).grid(row=0, column=0, sticky="ew")
 
-        summary = tk.Frame(frame, bg=theme.PANEL)
-        summary.grid(row=1, column=0, sticky="ew", pady=(theme.px(10), 0))
+        summary_card = self._sub_card(frame, pad=(16, 12))
+        summary_card.grid(row=1, column=0, sticky="ew", pady=(theme.px(12), 0))
+        summary = summary_card.body
         summary.grid_columnconfigure(1, weight=1)
         self._s5_summary: dict[str, tk.Label] = {}
         for index, (caption, key) in enumerate(
             (("外观", "src"), ("语音", "voice"), ("卡片", "id"), ("Live2D 绑定", "binding"))
         ):
             tk.Label(
-                summary, text=caption, bg=theme.PANEL, fg=theme.TEXT_DIM,
+                summary, text=caption, bg=theme.PANEL_2, fg=theme.TEXT_DIM,
                 font=theme.SMALL, anchor="nw",
             ).grid(row=index, column=0, sticky="nw", pady=(0, theme.px(3)))
             label = tk.Label(
-                summary, text="—", bg=theme.PANEL, fg=theme.TEXT_SUB,
+                summary, text="—", bg=theme.PANEL_2, fg=theme.TEXT_SUB,
                 font=theme.SMALL, anchor="nw", justify="left",
-                wraplength=theme.px(540),
+                wraplength=theme.px(600),
             )
             label.grid(
-                row=index, column=1, sticky="ew", padx=(theme.px(10), 0),
+                row=index, column=1, sticky="ew", padx=(theme.px(12), 0),
                 pady=(0, theme.px(3)),
             )
             self._s5_summary[key] = label
 
         tk.Label(
-            frame, text="输出文件", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
+            frame, text="输出文件", bg=theme.PANEL, fg=theme.TEXT, font=theme.H3,
             anchor="w",
-        ).grid(row=2, column=0, sticky="w", pady=(theme.px(10), theme.px(4)))
+        ).grid(row=2, column=0, sticky="w", pady=(theme.px(14), theme.px(6)))
         out_row = tk.Frame(frame, bg=theme.PANEL)
         out_row.grid(row=3, column=0, sticky="ew")
         out_row.grid_columnconfigure(0, weight=1)
@@ -709,33 +745,35 @@ class PackWizard(tk.Toplevel):
         )
         self._s5_out_entry.grid(row=0, column=0, sticky="ew", padx=(0, theme.px(8)))
         widgets.GhostButton(
-            out_row, text="另存为…", command=self._choose_output, height=36
+            out_row, text="另存为…", command=self._choose_output, height=38, padx=16
         ).grid(row=0, column=1)
 
         self._s5_out_note = tk.Label(
             frame, text="", bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.SMALL,
-            anchor="w", justify="left", wraplength=theme.px(600),
+            anchor="w", justify="left", wraplength=theme.px(_WRAP),
         )
         self._s5_out_note.grid(row=4, column=0, sticky="ew", pady=(theme.px(6), 0))
 
         tools = tk.Frame(frame, bg=theme.PANEL)
-        tools.grid(row=5, column=0, sticky="w", pady=(theme.px(6), 0))
+        tools.grid(row=5, column=0, sticky="w", pady=(theme.px(8), 0))
         self._s5_create_btn = widgets.GhostButton(
             tools, text="创建该目录", command=self._create_output_dir, height=30
         )
         self._s5_create_btn.grid(row=0, column=0)
         self._s5_create_btn.grid_remove()
-        widgets.GhostButton(
-            tools, text="恢复默认路径", command=self._restore_default_output, height=30
-        ).grid(row=0, column=1, padx=(theme.px(8), 0))
+        self._s5_restore_btn = widgets.LinkButton(
+            tools, text="恢复默认路径", command=self._restore_default_output,
+            font=theme.SMALL, surface=theme.PANEL,
+        )
+        self._s5_restore_btn.grid(row=0, column=1)
         self._s5_created = tk.Label(
             frame, text="", bg=theme.PANEL, fg=theme.OK, font=theme.SMALL,
-            anchor="w", justify="left", wraplength=theme.px(600),
+            anchor="w", justify="left", wraplength=theme.px(_WRAP),
         )
         self._s5_created.grid(row=6, column=0, sticky="ew", pady=(theme.px(4), 0))
 
         progress_box = tk.Frame(frame, bg=theme.PANEL)
-        progress_box.grid(row=7, column=0, sticky="ew", pady=(theme.px(12), 0))
+        progress_box.grid(row=7, column=0, sticky="ew", pady=(theme.px(18), 0))
         progress_box.grid_columnconfigure(0, weight=1)
         self._s5_progress = widgets.SlimProgress(
             progress_box, surface=theme.PANEL, height=12
@@ -748,15 +786,15 @@ class PackWizard(tk.Toplevel):
         self._s5_pct.grid(row=0, column=1)
 
         self._s5_info = tk.Label(
-            frame, text="准备就绪：点右下角「开始打包」开始。", bg=theme.PANEL,
+            frame, text="准备就绪：点右下角「开始打包」。", bg=theme.PANEL,
             fg=theme.TEXT_SUB, font=theme.SMALL, anchor="w", justify="left",
-            wraplength=theme.px(600),
+            wraplength=theme.px(_WRAP),
         )
         self._s5_info.grid(row=8, column=0, sticky="ew", pady=(theme.px(6), 0))
 
         self._s5_error = tk.Label(
             frame, text="", bg=theme.PANEL, fg=theme.ERROR, font=theme.SMALL,
-            anchor="w", justify="left", wraplength=theme.px(600),
+            anchor="w", justify="left", wraplength=theme.px(_WRAP),
         )
         self._s5_error.grid(row=9, column=0, sticky="ew", pady=(theme.px(6), 0))
         self._s5_error.grid_remove()
@@ -773,17 +811,18 @@ class PackWizard(tk.Toplevel):
     # ==================================================================
 
     def _draw_circle(self, canvas, number: int, state: str) -> None:
-        size = theme.px(28)
+        size = theme.px(26)
         try:
             canvas.delete("all")
             if state == "done":
-                fill, outline, text = theme.ACCENT, theme.ACCENT, theme.ON_ACCENT
+                # 已完成：深绿底 + 绿字（收敛），只有当前步是实心亮绿
+                fill, outline, text = theme.OK_BG, theme.ACCENT_DK, theme.ACCENT
                 width = 1
             elif state == "current":
-                fill, outline, text = theme.PANEL_2, theme.ACCENT, theme.ACCENT
-                width = 2
+                fill, outline, text = theme.ACCENT, theme.ACCENT, theme.ON_ACCENT
+                width = 1
             else:
-                fill, outline, text = theme.PANEL, theme.LINE, theme.TEXT_DIM
+                fill, outline, text = theme.PANEL_2, theme.LINE, theme.TEXT_DIM
                 width = 1
             inset = max(1, width)
             canvas.create_oval(
@@ -808,57 +847,28 @@ class PackWizard(tk.Toplevel):
                 state = "pending"
             self._draw_circle(item["circle"], index, state)
 
-            clickable = (index < current) and not self._packing and not self.controller.is_busy
+            clickable = (
+                (index < current)
+                and not self._result_shown
+                and not self._packing
+                and not self.controller.is_busy
+            )
             if state == "done":
-                title_fg = theme.ACCENT if (self._hover_step == index and clickable) else theme.TEXT
-                sub_fg = theme.TEXT_SUB
+                title_fg = (
+                    theme.ACCENT
+                    if (self._hover_step == index and clickable)
+                    else theme.TEXT_SUB
+                )
             elif state == "current":
-                title_fg = theme.TEXT
-                sub_fg = theme.TEXT_SUB
+                title_fg = theme.ACCENT
             else:
                 title_fg = theme.TEXT_DIM
-                sub_fg = theme.TEXT_DIM
-            item["title"].configure(fg=title_fg)
-            item["sub"].configure(fg=sub_fg, cursor="hand2" if clickable else "arrow")
-            item["cell"].configure(cursor="hand2" if clickable else "arrow")
-
-            acc_left = theme.ACCENT if index <= current else theme.LINE
-            acc_right = theme.ACCENT if index < current else theme.LINE
-            if self._result_shown:
-                acc_left = acc_right = theme.ACCENT
-            item["left"].configure(bg=acc_left)
-            item["right"].configure(bg=acc_right)
-
-    def _on_stepbar_configure(self, event) -> None:
-        """只记录宽度并去抖重排，绝不在 <Configure> 链里同步 update_idletasks。
-
-        改 wraplength 会改变子 label 的请求高度 → 再触发一次 <Configure>；
-        用 after(30) 去抖 + 宽度不变直接返回，切断重入死循环。
-        """
-        if event.widget is not self._stepbar_body:
-            return
-        width = max(theme.px(70), int(event.width / len(STEPS)) - theme.px(12))
-        if width <= 0 or width == self._stepbar_wrap:
-            return
-        self._stepbar_pending = width
-        if self._stepbar_after is not None:
-            try:
-                self.after_cancel(self._stepbar_after)
-            except (tk.TclError, ValueError):
-                pass
-        self._stepbar_after = self.after(30, self._apply_stepbar_wrap)
-
-    def _apply_stepbar_wrap(self) -> None:
-        self._stepbar_after = None
-        width = self._stepbar_pending
-        if not width or width == self._stepbar_wrap:
-            return
-        self._stepbar_wrap = width
-        for item in self._stepbar_cells:
-            try:
-                item["sub"].configure(wraplength=width)
-            except tk.TclError:
-                pass
+            cursor = "hand2" if clickable else "arrow"
+            item["title"].configure(fg=title_fg, cursor=cursor)
+            item["cell"].configure(cursor=cursor)
+            item["group"].configure(cursor=cursor)
+            item["top"].configure(cursor=cursor)
+            item["circle"].configure(cursor=cursor)
 
     def _step_clickable(self, index: int) -> bool:
         """index 是 0 基的格子下标；只有「已经走过的步骤」可以点回去。"""
@@ -897,8 +907,6 @@ class PackWizard(tk.Toplevel):
         frame = self._ensure_step(self._step)
         frame.grid(row=0, column=0, sticky="nsew")
         title = STEPS[self._step - 1][1]
-        self._step_pill.set(text=f"第 {self._step} / 5 步")
-        self._step_name.configure(text=title)
         self._update_stepbar()
         self._on_enter_step(self._step)
         self._apply_footer()
@@ -931,6 +939,7 @@ class PackWizard(tk.Toplevel):
         kind = controller.appearance_kind
         if kind == KIND_VOICE:
             self._s1_row.grid_remove()
+            self._s1_alt_btn.grid_remove()
             self._s1_status.configure(text="✓ 这张卡不做外观", fg=theme.OK)
             self._s1_detail.configure(
                 text="只打包语音、人格和台词；导入后沿用宿主 / 内置外观。"
@@ -939,6 +948,7 @@ class PackWizard(tk.Toplevel):
             return
 
         self._s1_row.grid()
+        self._s1_alt_btn.grid()
         if kind == KIND_MODEL3D:
             self._s1_pick_btn.configure(
                 text="选择模型文件…", command=self._browse_model_file
@@ -948,8 +958,7 @@ class PackWizard(tk.Toplevel):
             )
             empty_text = "还没有选择 3D 模型。"
             empty_detail = (
-                "点「选择模型文件…」选 .pmx / .gltf / .glb，"
-                "或「选择文件夹…」选模型所在目录（自动取第一个模型）。"
+                "选 .pmx / .gltf / .glb 文件；也可以选模型所在文件夹。"
             )
         else:
             self._s1_pick_btn.configure(
@@ -960,8 +969,7 @@ class PackWizard(tk.Toplevel):
             )
             empty_text = "还没有选择 Live2D 模型。"
             empty_detail = (
-                "点「选择文件夹…」选含 .model3.json 的目录，"
-                "或把路径粘进输入框后点「重新识别」。"
+                "选含 .model3.json 的文件夹；也可以把路径粘贴到上面后点「重新识别」。"
             )
 
         appearance = controller.appearance
@@ -996,7 +1004,7 @@ class PackWizard(tk.Toplevel):
                 if missing:
                     summary += f" · ⚠ 缺 {len(missing)} 个贴图文件（{missing[0]} 等）"
                 self._s1_detail.configure(text=summary)
-            notes.append("Live2D 模型会一起打进卡，导入后直接可用。")
+            notes.append("模型会一起打进卡，导入后直接可用。")
         else:
             name = appearance.get("name") or "模型"
             model_type = (
@@ -1008,11 +1016,11 @@ class PackWizard(tk.Toplevel):
             if brief:
                 detail += " · " + brief
             self._s1_detail.configure(text=detail)
-            notes.append("打包时会一并带上模型引用的贴图；源模型文件不会被改动。")
+            notes.append("模型引用的贴图会一起打包，源模型文件不会被改动。")
 
         voice = controller.voice
         if voice and voice.get("auto"):
-            notes.append(f"检测到同目录的 vits/，第 2 步会自动使用：{voice.get('root')}")
+            notes.append("检测到同目录的 vits/，第 2 步会自动使用。")
         extra = controller.optional_files()
         if extra:
             names = []
@@ -1031,12 +1039,11 @@ class PackWizard(tk.Toplevel):
             self._s2_status.configure(text="还没有选择语音包目录。", fg=theme.TEXT_SUB)
             if self.controller.appearance_kind == KIND_VOICE:
                 self._s2_detail.configure(
-                    text="点「选择文件夹…」选语音包（里面有 meta.json + text2dur.ms + mel2wav.ms），"
-                    "或选上一层含 vits/ 的目录。"
+                    text="语音包里有 meta.json 和两个 .ms 文件；选含 vits/ 的上一层目录也认。"
                 )
             else:
                 self._s2_detail.configure(
-                    text="如果第 1 步选的是整个素材根目录（里面有 vits/），这里会自动满足。"
+                    text="第 1 步选的是素材根目录时，这里会自动带上 vits/。"
                 )
             self._s2_guide_box.grid_remove()
             self._s2_auto_btn.grid_remove()
@@ -1052,8 +1059,8 @@ class PackWizard(tk.Toplevel):
             g2p = "G2P 数据齐全" if voice.get("g2p") else "G2P 数据缺失（发音质量下降）"
             self._s2_detail.configure(
                 text=(
-                    f"采样率 {sample or '—'} Hz ｜ {speakers or '—'} 个说话人 ｜ "
-                    f"模型 {human_bytes(voice.get('size') or 0)} ｜ {g2p}"
+                    f"采样率 {sample or '—'} Hz · {speakers or '—'} 个说话人 · "
+                    f"模型 {human_bytes(voice.get('size') or 0)} · {g2p}"
                 )
             )
             self._s2_guide_box.grid_remove()
@@ -1078,7 +1085,7 @@ class PackWizard(tk.Toplevel):
         elif kind == "empty" or not missing:
             self._s2_detail.configure(text=_EMPTY_GUIDE)
             self._s2_guide.configure(
-                text="语音包目录要么直接含三件套，要么含一层 vits/ 子目录。"
+                text="语音包目录要么直接含 meta.json 和两个 .ms，要么含一层 vits/。"
             )
             self._s2_guide_box.grid()
         else:
@@ -1114,11 +1121,11 @@ class PackWizard(tk.Toplevel):
             found.append("lines.json")
         if found:
             self._s3_optional.configure(
-                text="可选素材：" + "、".join(found) + " 会自动一起打包。"
+                text="可选素材：会自动带上 " + "、".join(found)
             )
         else:
             self._s3_optional.configure(
-                text="可选素材：没有找到 persona.txt / lines.json（可选，不影响打包）。"
+                text="可选素材：没有找到 persona.txt / lines.json（不影响打包）。"
             )
 
     def _refresh_id(self) -> None:
@@ -1162,8 +1169,8 @@ class PackWizard(tk.Toplevel):
             return
         if controller.is_busy:
             self._set_s4_language(None)
-            self._s4_issues.set_busy("正在组装素材到临时目录…")
-            self._s4_note.configure(text="正在准备素材：复制 → 校验，完成后这里会出报告。", fg=theme.TEXT_SUB)
+            self._s4_issues.set_busy("正在检查素材…")
+            self._set_s4_note("正在把素材整理到临时目录并检查，完成后这里会显示结果。")
             self._s3_report_token = None
             return
         report = controller.dir_report
@@ -1173,14 +1180,12 @@ class PackWizard(tk.Toplevel):
                 self._s4_issues.set_guide_text(
                     "准备素材失败：\n\n" + controller.prepare_error
                 )
-                self._s4_note.configure(
-                    text="✖ 准备素材失败：" + controller.prepare_error, fg=theme.ERROR
-                )
+                self._set_s4_note("✖ 准备素材失败：" + controller.prepare_error, theme.ERROR)
             else:
                 self._s4_issues.set_guide_text(
                     "还没有校验结果。点「重新检查」重试；如果一直停在这里，回第 1 / 2 步检查目录。"
                 )
-                self._s4_note.configure(text="等待校验结果…", fg=theme.TEXT_SUB)
+                self._set_s4_note("等待检查结果…")
             self._s3_report_token = None
             return
         if id(report) != self._s3_report_token:
@@ -1191,19 +1196,27 @@ class PackWizard(tk.Toplevel):
         errors = counts.get("error", 0)
         warnings = counts.get("warning", 0)
         if errors:
-            self._s4_note.configure(
-                text=(
-                    f"有 {errors} 个错误要改：必须修复后才能继续。"
-                    "可以点「上一步」回第 1 / 2 / 3 步改，改完点「重新检查」。"
-                ),
-                fg=theme.ERROR,
-            )
+            self._set_s4_note("点「上一步」回去修改，改完点「重新检查」。")
         elif warnings:
-            self._s4_note.configure(
-                text=f"可以打包（有 {warnings} 条提醒，不影响导入）。", fg=theme.WARN
-            )
+            self._set_s4_note("提醒不影响导入，可以直接继续。")
         else:
-            self._s4_note.configure(text="可以打包。", fg=theme.OK)
+            self._set_s4_note("")
+
+    def _set_s4_note(self, text: str, fg: str | None = None) -> None:
+        """结论卡下面那行小字（进度 / 指引）：有内容才占位置。"""
+        label = getattr(self, "_s4_note", None)
+        if label is None:
+            return
+        try:
+            if text:
+                label.configure(text=text, fg=fg or theme.TEXT_SUB)
+                if not label.winfo_manager():
+                    label.grid()
+            else:
+                label.configure(text="")
+                label.grid_remove()
+        except tk.TclError:
+            pass
 
     def _set_s4_language(self, language) -> None:
         """显示 / 隐藏第 4 步的语言行（文案与级别全部来自报告里的 language 段）。"""
@@ -1376,7 +1389,7 @@ class PackWizard(tk.Toplevel):
             pass
         self._s5_progress.set_progress(0, 100)
         self._s5_pct.configure(text="0%")
-        self._s5_info.configure(text="准备就绪：点右下角「开始打包」开始。")
+        self._s5_info.configure(text="准备就绪：点右下角「开始打包」。")
         self._s5_cancel_btn.state(["disabled"])
         self._refresh_step5_summary()
         self._refresh_output_note()
@@ -1428,8 +1441,10 @@ class PackWizard(tk.Toplevel):
             self._s5_out_note.configure(text="ⓘ 路径可用。", fg=theme.TEXT_SUB)
         if kind == "missing_dir":
             self._s5_create_btn.grid()
+            self._s5_restore_btn.grid_configure(padx=(theme.px(12), 0))
         else:
             self._s5_create_btn.grid_remove()
+            self._s5_restore_btn.grid_configure(padx=0)
         self._s5_created.configure(text="")
 
     # ==================================================================
@@ -1846,14 +1861,11 @@ class PackWizard(tk.Toplevel):
         except (TypeError, ValueError):
             return
         pct = min(100.0, max(0.0, done_i * 100.0 / total_i))
-        self._s4_note.configure(
-            text=(
-                f"正在准备素材：{human_bytes(done_i)} / {human_bytes(total_i)} · "
-                f"当前：{current}"
-            ),
-            fg=theme.TEXT_SUB,
+        self._set_s4_note(
+            f"正在准备素材：{human_bytes(done_i)} / {human_bytes(total_i)} · "
+            f"当前：{current}"
         )
-        self._s4_issues.set_busy(f"正在组装素材… {pct:.0f}%")
+        self._s4_issues.set_busy(f"正在检查素材… {pct:.0f}%")
 
     def on_prepare_done(self, report) -> None:
         if 4 in self._step_frames:
@@ -2008,8 +2020,6 @@ class PackWizard(tk.Toplevel):
         for frame in self._step_frames.values():
             frame.grid_remove()
         self._footer.grid_remove()
-        self._step_pill.set(text="已完成")
-        self._step_name.configure(text="打包成功" if variant != "error" else "产物已生成")
         self._update_stepbar()
 
         frame = tk.Frame(self._content, bg=theme.PANEL)
@@ -2028,39 +2038,60 @@ class PackWizard(tk.Toplevel):
         ).pack(side="left", padx=(theme.px(10), 0))
         tk.Label(
             frame, text=headline, bg=theme.PANEL, fg=theme.TEXT_SUB, font=theme.BODY,
-            anchor="w", justify="left", wraplength=theme.px(640),
-        ).grid(row=1, column=0, sticky="ew", pady=(theme.px(10), 0))
+            anchor="w", justify="left", wraplength=theme.px(_WRAP),
+        ).grid(row=1, column=0, sticky="ew", pady=(theme.px(8), 0))
 
-        detail = tk.Frame(frame, bg=theme.PANEL_2)
-        detail.grid(row=2, column=0, sticky="ew", pady=(theme.px(12), 0))
+        # 产物信息卡：路径一整行，大小 / 条目数并排成两个关键数字
+        card = self._sub_card(frame, pad=(16, 12))
+        card.grid(row=2, column=0, sticky="ew", pady=(theme.px(14), 0))
+        detail = card.body
+        detail.grid_columnconfigure(0, minsize=theme.px(96))
         detail.grid_columnconfigure(1, weight=1)
-        lines = [("产物路径", out_path or "—")]
+        tk.Label(
+            detail, text="产物路径", bg=theme.PANEL_2, fg=theme.TEXT_DIM,
+            font=theme.SMALL, anchor="nw",
+        ).grid(row=0, column=0, sticky="nw")
+        tk.Label(
+            detail, text=out_path or "—", bg=theme.PANEL_2, fg=theme.TEXT,
+            font=theme.BODY, anchor="nw", justify="left", wraplength=theme.px(600),
+        ).grid(row=0, column=1, sticky="ew", padx=(theme.px(14), 0))
         try:
             size = os.path.getsize(out_path) if out_path else 0
         except OSError:
             size = 0
         bytes_value = (result or {}).get("bytes") or size
-        lines.append(("文件大小", human_bytes(bytes_value)))
         entries = (result or {}).get("entries")
-        lines.append(("条目数", f"{entries} 个" if entries else "—"))
+        stats = tk.Frame(detail, bg=theme.PANEL_2)
+        stats.grid(row=1, column=0, columnspan=2, sticky="w", pady=(theme.px(14), 0))
+        for index, (caption, value) in enumerate(
+            (
+                ("文件大小", human_bytes(bytes_value)),
+                ("条目数", f"{entries} 个" if entries else "—"),
+            )
+        ):
+            box = tk.Frame(stats, bg=theme.PANEL_2)
+            box.grid(row=0, column=index, sticky="w", padx=(0, theme.px(56)))
+            tk.Label(
+                box, text=value, bg=theme.PANEL_2, fg=theme.TEXT,
+                font=theme.ui_font(13, bold=True), anchor="w",
+            ).pack(anchor="w")
+            tk.Label(
+                box, text=caption, bg=theme.PANEL_2, fg=theme.TEXT_DIM,
+                font=theme.SMALL, anchor="w",
+            ).pack(anchor="w", pady=(theme.px(2), 0))
         bindings_path = getattr(self.controller, "bindings_path", "") or ""
         if bindings_path:
-            lines.append(("Live2D 绑定", bindings_path))
-        for index, (caption, value) in enumerate(lines):
             tk.Label(
-                detail, text=caption, bg=theme.PANEL_2, fg=theme.TEXT_DIM,
+                detail, text="Live2D 绑定", bg=theme.PANEL_2, fg=theme.TEXT_DIM,
                 font=theme.SMALL, anchor="nw",
-            ).grid(row=index, column=0, sticky="nw", padx=(theme.px(14), 0), pady=(theme.px(6), 0))
+            ).grid(row=2, column=0, sticky="nw", pady=(theme.px(12), 0))
             tk.Label(
-                detail, text=value, bg=theme.PANEL_2,
-                fg=theme.TEXT if index == 0 else theme.TEXT_SUB,
-                font=theme.SMALL if index else theme.BODY,
-                anchor="nw", justify="left", wraplength=theme.px(600),
+                detail, text=bindings_path, bg=theme.PANEL_2, fg=theme.TEXT_SUB,
+                font=theme.SMALL, anchor="nw", justify="left", wraplength=theme.px(600),
             ).grid(
-                row=index, column=1, sticky="ew", padx=(theme.px(14), theme.px(14)),
-                pady=(theme.px(6), 0),
+                row=2, column=1, sticky="ew", padx=(theme.px(14), 0),
+                pady=(theme.px(12), 0),
             )
-        tk.Frame(detail, bg=theme.PANEL_2, height=theme.px(6)).grid(row=len(lines), column=0)
 
         # 详情默认收起：模型概况 / 贴图 / 动作覆盖 / 绑定写入结果 / 校验预览都收在这里
         fold = widgets.Fold(
@@ -2076,7 +2107,7 @@ class PackWizard(tk.Toplevel):
         if summary_lines:
             tk.Label(
                 body, text="\n".join(summary_lines), bg=theme.PANEL_2, fg=theme.TEXT_SUB,
-                font=theme.SMALL, anchor="w", justify="left", wraplength=theme.px(620),
+                font=theme.SMALL, anchor="w", justify="left", wraplength=theme.px(_WRAP - 30),
             ).grid(
                 row=detail_row, column=0, sticky="ew",
                 padx=theme.px(14), pady=(theme.px(10), 0),
@@ -2086,7 +2117,7 @@ class PackWizard(tk.Toplevel):
         if bindings_error:
             tk.Label(
                 body, text="⚠ " + bindings_error, bg=theme.PANEL_2, fg=theme.WARN,
-                font=theme.SMALL, anchor="w", justify="left", wraplength=theme.px(620),
+                font=theme.SMALL, anchor="w", justify="left", wraplength=theme.px(_WRAP - 30),
             ).grid(
                 row=detail_row, column=0, sticky="ew",
                 padx=theme.px(14), pady=(theme.px(8), 0),
@@ -2101,7 +2132,7 @@ class PackWizard(tk.Toplevel):
                     "（完整列表见主窗口「体检」页）"
                 ),
                 bg=theme.PANEL_2, fg=theme.TEXT_SUB, font=theme.SMALL,
-                anchor="w", justify="left", wraplength=theme.px(620),
+                anchor="w", justify="left", wraplength=theme.px(_WRAP - 30),
             ).grid(
                 row=detail_row, column=0, sticky="ew",
                 padx=theme.px(14), pady=(theme.px(8), 0),
@@ -2109,22 +2140,22 @@ class PackWizard(tk.Toplevel):
             detail_row += 1
         tk.Label(
             body,
-            text="源素材目录没有被改动；临时组装目录已清理，主窗口「体检」页已同步为这张卡。",
+            text="源素材没有改动；临时目录已清理，「体检」页已同步为这张卡。",
             bg=theme.PANEL_2, fg=theme.TEXT_DIM, font=theme.SMALL,
-            anchor="w", justify="left", wraplength=theme.px(620),
+            anchor="w", justify="left", wraplength=theme.px(_WRAP - 30),
         ).grid(
             row=detail_row, column=0, sticky="ew",
             padx=theme.px(14), pady=(theme.px(8), theme.px(10)),
         )
 
         actions = tk.Frame(frame, bg=theme.PANEL)
-        actions.grid(row=5, column=0, sticky="ew", pady=(theme.px(14), 0))
+        actions.grid(row=5, column=0, sticky="ew", pady=(theme.px(16), 0))
         widgets.PrimaryButton(
             actions, text="打开所在文件夹", command=lambda: self._open_folder(out_path),
-            height=38, padx=18,
+            height=42, padx=22,
         ).pack(side="left")
         widgets.GhostButton(
-            actions, text="完成", command=self._finish, height=38, padx=22
+            actions, text="完成", command=self._finish, height=40, padx=24
         ).pack(side="right")
 
     @staticmethod
@@ -2217,12 +2248,6 @@ class PackWizard(tk.Toplevel):
             except (tk.TclError, ValueError):
                 pass
             self._result_after = None
-        if self._stepbar_after is not None:
-            try:
-                self.after_cancel(self._stepbar_after)
-            except (tk.TclError, ValueError):
-                pass
-            self._stepbar_after = None
         self._closing = True
         self.controller.detach_wizard(self)
         try:
@@ -2299,9 +2324,9 @@ class PackWizard(tk.Toplevel):
         screen_h = self.winfo_screenheight()
         try:
             want_w = max(self.winfo_reqwidth(), theme.px(880))
-            want_h = max(self.winfo_reqheight(), theme.px(660))
+            want_h = max(self.winfo_reqheight(), theme.px(740))
         except tk.TclError:
-            want_w, want_h = theme.px(880), theme.px(660)
+            want_w, want_h = theme.px(880), theme.px(740)
         width = min(want_w, int(screen_w * 0.94))
         height = min(want_h, int(screen_h * 0.90))
 

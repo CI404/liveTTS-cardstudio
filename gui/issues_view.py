@@ -30,12 +30,31 @@ except ImportError:  # pragma: no cover - 兜底：直接跑本文件时
 
 
 class IssuesView(tk.Frame):
-    """可滚动的校验结果面板；一个页面一个实例，两个页面共用同一实现。"""
+    """可滚动的校验结果面板；一个页面一个实例，两个页面共用同一实现。
 
-    def __init__(self, master, *, context: str = "pack"):
+    ``compact=True`` 是打包向导第 4 步用的「结论摘要 + 列表」拆分布局：
+    摘要（结论句 + 计数 + 三轨 chip）不再由本控件自己摆放，而是通过
+    ``self.summary`` 交给调用方放进「校验结果」卡片（``summary_master`` 指定
+    摘要的父容器，必须是调用方卡片里的 Frame）；``self`` 只保留可滚动的
+    issue 列表/引导区，从而能排在「模型概况 / 语言行」之后。
+    """
+
+    def __init__(
+        self,
+        master,
+        *,
+        context: str = "pack",
+        compact: bool = False,
+        summary_master: tk.Misc | None = None,
+        summary_surface: str | None = None,
+    ):
         super().__init__(master, bg=theme.PANEL)
         # context 决定结论文案：打包页说"修复后才能打包"，体检页说"用打包页重打包"。
         self._context = context if context in ("pack", "inspect") else "pack"
+        self._compact = bool(compact)
+        self._summary_bg = summary_surface or (theme.PANEL_2 if self._compact else theme.PANEL)
+        self._pill_neutral_fill = theme.PANEL if self._compact else theme.PANEL_2
+        self._summary_master = summary_master if summary_master is not None else self
         self._report: dict | None = None
         self._issues: list[dict] = []
         self._rows: list[dict] = []
@@ -43,11 +62,14 @@ class IssuesView(tk.Frame):
         self._guide_text = ""
         self._last_width = 0
 
-        self.grid_rowconfigure(1, weight=1)
+        self.grid_rowconfigure(0 if self._compact else 1, weight=1)
         self.grid_columnconfigure(0, weight=1)
 
         self._build_header()
         self._build_body()
+        if self._compact:
+            # 摘要不归本控件摆放：调用方负责 grid(self.summary)。
+            self.summary.bind("<Configure>", self._on_summary_configure, add="+")
         # 面板宽度变化时重算折行（只在宽度真的变了才做，避免反复 reflow）
         self.bind("<Configure>", self._on_view_configure)
 
@@ -58,41 +80,69 @@ class IssuesView(tk.Frame):
     # ------------------------------------------------------------------
 
     def _build_header(self) -> None:
-        header = tk.Frame(self, bg=theme.PANEL)
-        header.grid(row=0, column=0, sticky="ew")
+        bg = self._summary_bg
+        header = tk.Frame(self._summary_master, bg=bg)
+        self.summary = header
         header.grid_columnconfigure(0, weight=1)
 
         # 第一行：卡片标题 + 三个级别计数 pill（点一下滚到对应级别的第一条）
-        line1 = tk.Frame(header, bg=theme.PANEL)
+        line1 = tk.Frame(header, bg=bg)
         line1.grid(row=0, column=0, sticky="ew")
-        tk.Label(
-            line1, text="校验结果", bg=theme.PANEL, fg=theme.TEXT,
-            font=theme.H2, anchor="w",
-        ).pack(side="left", padx=(0, theme.px(12)))
 
         self._badges: dict[str, widgets.Pill] = {}
-        badges_row = tk.Frame(line1, bg=theme.PANEL)
-        badges_row.pack(side="left")
+        badges_row = tk.Frame(line1, bg=bg)
         for level in ("error", "warning", "info"):
             pill = widgets.Pill(
                 badges_row,
                 text=f"{theme.LEVEL_MARK[level]} {theme.LEVEL_NAME[level]} 0",
                 fg=theme.TEXT_DIM,
-                fill=theme.PANEL_2,
+                fill=self._pill_neutral_fill,
                 border=theme.LINE,
                 font=theme.SMALL,
                 height=22,
                 padx=10,
-                surface=theme.PANEL,
+                surface=bg,
                 command=lambda lv=level: self._scroll_to_level(lv),
             )
             pill.pack(side="left", padx=(0, theme.px(6)))
             self._badges[level] = pill
         self._badges_row = badges_row
 
+        if self._compact:
+            # 紧凑模式（向导第 4 步）：结论句放最前、字号加大；计数 pill 靠右。
+            line1.grid_columnconfigure(0, weight=1)
+            self._verdict_label = tk.Label(
+                line1, text="", bg=bg, fg=theme.TEXT, font=theme.H2,
+                anchor="w", justify="left", wraplength=theme.px(420),
+            )
+            self._verdict_label.grid(
+                row=0, column=0, sticky="w", padx=(0, theme.px(12))
+            )
+            badges_row.grid(row=0, column=1, sticky="ne")
+        else:
+            line1.grid_columnconfigure(1, weight=1)
+            tk.Label(
+                line1, text="校验结果", bg=bg, fg=theme.TEXT,
+                font=theme.H2, anchor="w",
+            ).grid(row=0, column=0, sticky="w", padx=(0, theme.px(12)))
+            badges_row.grid(row=0, column=1, sticky="w")
+            self._verdict_label = tk.Label(
+                header,
+                text="",
+                bg=bg,
+                fg=theme.TEXT,
+                font=theme.BODY,
+                anchor="w",
+                justify="left",
+                wraplength=theme.px(420),
+            )
+
         # 第二行：三轨 chip（parsable / ok / importable，双轨判断）
-        line2 = tk.Frame(header, bg=theme.PANEL)
-        line2.grid(row=1, column=0, sticky="ew", pady=(theme.px(6), 0))
+        line2 = tk.Frame(header, bg=bg)
+        line2.grid(
+            row=1, column=0, sticky="ew",
+            pady=(theme.px(8 if self._compact else 6), 0),
+        )
         self._chips: dict[str, widgets.Pill] = {}
         for key, caption in (
             ("parsable", "可解析 parsable"),
@@ -103,46 +153,48 @@ class IssuesView(tk.Frame):
                 line2,
                 text=f"{caption}：—",
                 fg=theme.TEXT_SUB,
-                fill=theme.PANEL_2,
+                fill=self._pill_neutral_fill,
                 border=theme.LINE,
                 font=theme.SMALL,
                 height=22,
                 padx=10,
-                surface=theme.PANEL,
+                surface=bg,
                 command=lambda k=key: self._scroll_to_track(k),
             )
             pill.pack(side="left", padx=(0, theme.px(6)))
             self._chips[key] = pill
 
-        # 第三行：结论句（占满整行宽度；长结论折行而不是被裁掉）
-        self._verdict_label = tk.Label(
-            header,
-            text="",
-            bg=theme.PANEL,
-            fg=theme.TEXT,
-            font=theme.BODY,
-            anchor="w",
-            justify="left",
-            wraplength=theme.px(420),
-        )
-        self._verdict_label.grid(row=2, column=0, sticky="ew", pady=(theme.px(6), 0))
+        if not self._compact:
+            # 第三行：结论句（占满整行宽度；长结论折行而不是被裁掉）
+            self._verdict_label.grid(
+                row=2, column=0, sticky="ew", pady=(theme.px(6), 0)
+            )
 
         self._note_label = tk.Label(
             header,
             text="",
-            bg=theme.PANEL,
+            bg=bg,
             fg=theme.ERROR,
             font=theme.SMALL,
             anchor="w",
             justify="left",
             wraplength=theme.px(420),
         )
-        self._note_label.grid(row=3, column=0, sticky="ew", pady=(theme.px(2), 0))
+        self._note_label.grid(
+            row=2 if self._compact else 3, column=0, sticky="ew",
+            pady=(theme.px(2), 0),
+        )
         self._note_label.grid_remove()
+
+        if not self._compact:
+            header.grid(row=0, column=0, sticky="ew")
 
     def _build_body(self) -> None:
         body = tk.Frame(self, bg=theme.PANEL)
-        body.grid(row=1, column=0, sticky="nsew", pady=(theme.px(8), 0))
+        body.grid(
+            row=0 if self._compact else 1, column=0, sticky="nsew",
+            pady=(0 if self._compact else theme.px(8), 0),
+        )
         body.grid_rowconfigure(0, weight=1)
         body.grid_columnconfigure(0, weight=1)
 
@@ -245,15 +297,11 @@ class IssuesView(tk.Frame):
         self._issues = []
         self._counts = {"error": 0, "warning": 0, "info": 0}
         self._refresh_badges()
-        for key, caption in (
-            ("parsable", "可解析 parsable"),
-            ("importable", "可导入 importable"),
-            ("ok", "校验 ok"),
-        ):
+        for key in ("parsable", "ok", "importable"):
             self._chips[key].set(
-                text=f"{caption}：—",
+                text=self._chip_text(key, None),
                 fg=theme.TEXT_SUB,
-                fill=theme.PANEL_2,
+                fill=self._pill_neutral_fill,
                 border=theme.LINE,
             )
         self._verdict_label.configure(text="尚未校验。", fg=theme.TEXT_SUB)
@@ -340,31 +388,49 @@ class IssuesView(tk.Frame):
                 pill.set(
                     text=f"{theme.LEVEL_MARK[level]} {theme.LEVEL_NAME[level]} 0",
                     fg=theme.TEXT_DIM,
-                    fill=theme.PANEL_2,
+                    fill=self._pill_neutral_fill,
                     border=theme.LINE,
                 )
 
+    def _chip_text(self, key: str, value: bool | None) -> str:
+        """三轨 chip 文案：主窗口沿用带英文字段的旧文案；向导里用短中文 + ✓/✗。"""
+        if self._compact:
+            caption = {
+                "parsable": "可解析",
+                "ok": "校验通过",
+                "importable": "可导入",
+            }.get(key, key)
+            if value is True:
+                return f"{caption} ✓"
+            if value is False:
+                return f"{caption} ✗"
+            return f"{caption} —"
+        caption = {
+            "parsable": "可解析 parsable",
+            "ok": "校验 ok",
+            "importable": "可导入 importable",
+        }.get(key, key)
+        if isinstance(value, bool):
+            return f"{caption}：{'是' if value else '否'}"
+        return f"{caption}：—"
+
     def _refresh_chips(self) -> None:
         report = self._report or {}
-        for key, caption in (
-            ("parsable", "可解析 parsable"),
-            ("importable", "可导入 importable"),
-            ("ok", "校验 ok"),
-        ):
+        for key in ("parsable", "ok", "importable"):
             value = report.get(key)
             if isinstance(value, bool):
                 ok = value
                 self._chips[key].set(
-                    text=f"{caption}：{'是' if ok else '否'}",
+                    text=self._chip_text(key, ok),
                     fg=theme.OK if ok else theme.ERROR,
                     fill=theme.OK_BG if ok else theme.ERROR_BG,
                     border=theme.OK_BG if ok else theme.ERROR_BG,
                 )
             else:
                 self._chips[key].set(
-                    text=f"{caption}：—",
+                    text=self._chip_text(key, None),
                     fg=theme.TEXT_SUB,
-                    fill=theme.PANEL_2,
+                    fill=self._pill_neutral_fill,
                     border=theme.LINE,
                 )
 
@@ -666,6 +732,21 @@ class IssuesView(tk.Frame):
         self._last_width = event.width
         self._apply_wrap(self._canvas.winfo_width() or event.width)
 
+    def _on_summary_configure(self, event=None) -> None:
+        """紧凑模式：摘要卡片宽度变化时重算结论句折行（给右侧计数 pill 让位）。"""
+        if not self._compact:
+            return
+        width = int(getattr(event, "width", 0) or self.summary.winfo_width() or 0)
+        if width <= 1:
+            return
+        badges_w = self._badges_row.winfo_reqwidth()
+        wrap = max(theme.px(220), width - badges_w - theme.px(20))
+        try:
+            self._verdict_label.configure(wraplength=wrap)
+            self._note_label.configure(wraplength=max(theme.px(200), width - theme.px(4)))
+        except tk.TclError:
+            pass
+
     def _apply_wrap(self, width: int) -> None:
         width = max(width, theme.px(320))
         wrap_msg = max(theme.px(260), width - theme.px(170))
@@ -676,6 +757,9 @@ class IssuesView(tk.Frame):
                 info["hint"].configure(wraplength=wrap_hint)
             if info.get("path") is not None:
                 info["path"].configure(wraplength=wrap_msg)
+        if self._compact:
+            # 结论句在摘要卡片里，宽度跟卡片走（由 _on_summary_configure 维护）。
+            return
         # 结论句横跨整行：wraplength 必须跟整块面板的实际宽度走，
         # 否则 label 会按旧宽度折行（在窄窗口里尤其明显）。
         view_width = self.winfo_width()
