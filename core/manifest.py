@@ -12,7 +12,7 @@ SPEC 相关章节：
 * §7.1 / §7.2 读取矩阵与 v1 → v2 归一化规则
 * §7.3 写 v2 的硬规则
 * PACKER_HANDOFF §12.2 卡 v3：``contents.anim`` / ``contents.live2dHint``
-* PACKER_ALIGN_v3 D1/D4：写 v3（默认）；读继续兼容 v1/v2；Live2D 卡仍写 v2
+* PACKER_HANDOFF D1/D4：写 v3（默认）；读继续兼容 v1/v2；Live2D 卡仍写 v2
 * CARDSTUDIO_REQUEST_v2.2 §1：v3 顶层 ``language``（ja / zh / other），由
   :mod:`core.language` 从 ``vits/meta.json`` 符号表推出；显式声明可覆盖
 
@@ -505,7 +505,7 @@ def build_manifest_info(
     :return: ``{"manifest", "version", "extra_files", "pmx_plan", "prune_prefixes",
         "avatar_entry", "format", "language"}``。
 
-    版本选择（PACKER_ALIGN_v3 D4）：
+    版本选择（PACKER_HANDOFF D4）：
 
     * ``auto``：有 pmx / gltf / image 内容 → v3；只有 live2d 内容（或什么都没有）→ v2
       （现有 GUI / Live2D 路径继续写 v2）；

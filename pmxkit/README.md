@@ -5,7 +5,7 @@
 运行时不再读取任何 JS 文件（语义表已生成进包内）。
 
 > 契约来源：`E:\liveTTS\docs\PACKER_HANDOFF.md` §3–§7、§9、§11；
-> 接口约定：`E:\liveTTS\docs\PACKER_ALIGN_v3.md` §3（工作包 A pmxkit）。
+> 接口约定：`PACKER_HANDOFF.md` §3–§7。
 
 ## 文件
 
@@ -31,7 +31,7 @@ import pmxkit
 result = pmxkit.analyze(pmx_path)      # str 或 pathlib.Path
 ```
 
-返回契约字段（`PACKER_ALIGN_v3.md` §3）：
+返回契约字段（`PACKER_HANDOFF.md` §3–§7）：
 
 ```python
 {

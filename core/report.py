@@ -2,7 +2,7 @@
 """卡 v3 的 ``report.json`` 构造与 ``pmxkit`` 可选依赖桥。
 
 契约：PACKER_HANDOFF §7（report.json 形状）/ §11（贴图预算）/ §12.2；
-包间接口：PACKER_ALIGN_v3 §3（``pmxkit.analyze(pmx_path)`` 的返回键）。
+包间接口：PACKER_HANDOFF §3（``pmxkit.analyze(pmx_path)`` 的返回键）。
 
 ``pmxkit`` 是另一个工作包，**不 hard depend**：没导入到时返回最小 report
 （source/sizeBytes + errors 里注明 pmxkit 不可用），打包照常完成。

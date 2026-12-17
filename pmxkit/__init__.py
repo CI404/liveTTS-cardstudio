@@ -5,7 +5,7 @@
     import pmxkit
     result = pmxkit.analyze(pmx_path)   # str 或 pathlib.Path
 
-返回（契约字段，PACKER_ALIGN_v3 §3 / PACKER_HANDOFF §3–§7、§9、§11）::
+返回（契约字段，PACKER_HANDOFF §3–§7、§9、§11）::
 
     {
       "counts": {...}, "textures": {...},

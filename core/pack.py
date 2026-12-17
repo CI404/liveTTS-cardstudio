@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """打包：素材目录 → .lcard。
 
-同时支持两种卡形态（PACKER_ALIGN_v3 D1/D4）：
+同时支持两种卡形态（PACKER_HANDOFF D1/D4）：
 
 * **v2**（Live2D 卡，现有 GUI 路径）：``manifest.version = 2``，
   ``contents = {avatar(live2d), voice, persona, lines}``；

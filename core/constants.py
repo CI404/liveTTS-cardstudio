@@ -12,7 +12,7 @@ SPEC 未列入但实现必需的派生常量统一放在文件后半段，并注
 
 #: 支持读入的 manifest 版本（v1 旧格式 / v2 avatar / v3 卡，PACKER_HANDOFF §12.2）
 SUPPORTED_FORMAT_VERSIONS = (1, 2, 3)
-#: 打包器默认输出形态（v3；PACKER_ALIGN_v3 D1/D4）
+#: 打包器默认输出形态（v3；PACKER_HANDOFF D1/D4）
 WRITE_FORMAT_VERSION = 3
 #: 仍可写入的 v2 形态：GUI 本轮不改，Live2D 卡继续走 v2；``--format 2`` 可强制回退
 V2_FORMAT_VERSION = 2
